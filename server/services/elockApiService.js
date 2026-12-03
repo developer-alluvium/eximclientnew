@@ -138,6 +138,175 @@ class ElockApiService {
     }
 
     /**
+     * Fallback: recover open LRs missing from client-elock-assign (e.g. when the
+     * client appears as consignor rather than consignee) via client-Transport-data
+     * and elock-status-history.
+     */
+    async fetchMissingOpenAssignments({
+        ieCodeNo,
+        status = "",
+        existingJobs = [],
+        apiKey,
+        serviceToken,
+        authToken,
+
+
+        
+    }) {
+        const normalizedStatus =
+            status && status !== "All Status" ? String(status).toUpperCase() : "";
+
+        // Only needed for active/all views; UNASSIGNED/RETURNED do not rely on open-LR history
+        if (!ieCodeNo || (normalizedStatus && normalizedStatus !== "ASSIGNED")) {
+            return [];
+        }
+
+        const headers = {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "x-api-key": apiKey,
+            ...(serviceToken && { Authorization: `Bearer ${serviceToken}` }),
+            ...(authToken && { Authorization: `Bearer ${authToken}` }),
+        };
+
+        try {
+            const transportResponse = await axios.get(
+                `${this.thirdPartyBaseURL}/client-Transport-data`,
+                {
+                    params: { ieCodeNo },
+                    timeout: 15000,
+                    headers,
+                }
+            );
+
+            const rows = Array.isArray(transportResponse.data?.data)
+                ? transportResponse.data.data
+                : [];
+            const organisation = transportResponse.data?.organisation || null;
+
+            const existingIds = new Set(
+                existingJobs
+                    .map((j) => String(j._id || j.container_id || ""))
+                    .filter(Boolean)
+            );
+            const existingTrKeys = new Set(
+                existingJobs.map(
+                    (j) => `${j.tr_no || ""}|${j.container_number || ""}`
+                )
+            );
+
+            const missingOpenLrs = rows
+                .filter(
+                    (item) =>
+                        item &&
+                        item.lr_completed === false &&
+                        item.container_id &&
+                        !existingIds.has(String(item.container_id)) &&
+                        !existingTrKeys.has(
+                            `${item.tr_no || ""}|${item.container_number || ""}`
+                        )
+                )
+                .slice(0, 25);
+
+            if (missingOpenLrs.length === 0) {
+                return [];
+            }
+
+            const orgNames = [organisation?.name, organisation?.alias]
+                .filter(Boolean)
+                .map((n) => n.trim().toLowerCase());
+            const matchesOrg = (partyName) =>
+                Boolean(
+                    partyName &&
+                        orgNames.includes(String(partyName).trim().toLowerCase())
+                );
+
+            const historyResults = await Promise.all(
+                missingOpenLrs.map((item) =>
+                    axios
+                        .get(
+                            `${this.thirdPartyBaseURL}/elock-status-history/${item.container_id}`,
+                            { timeout: 10000, headers }
+                        )
+                        .then((res) => ({ item, history: res.data }))
+                        .catch(() => ({ item, history: null }))
+                )
+            );
+
+            const recoveredJobs = [];
+            for (const { item, history } of historyResults) {
+                if (!history?.success || !history?.data) continue;
+
+                const currentStatus = String(
+                    history.data.currentStatus || ""
+                ).toUpperCase();
+                if (!currentStatus) continue;
+                if (normalizedStatus && currentStatus !== normalizedStatus) {
+                    continue;
+                }
+
+                const isConsignorOrg = matchesOrg(item.consignor);
+                const isConsigneeOrg = matchesOrg(item.consignee);
+
+                const buildParty = (name, isMatchedOrg) => {
+                    if (isMatchedOrg && organisation) {
+                        return { ...organisation, name: name || organisation.name, ieCodeNo };
+                    }
+                    return { name: name || "N/A", ieCodeNo: isMatchedOrg ? ieCodeNo : "" };
+                };
+
+                const latestEntry = Array.isArray(history.data.history)
+                    ? history.data.history[history.data.history.length - 1]
+                    : null;
+
+                recoveredJobs.push({
+                    _id: String(item.container_id),
+                    pr_id: item.pr_id,
+                    container_id: String(item.container_id),
+                    tr_no: item.tr_no,
+                    container_number: item.container_number,
+                    vehicle_no: item.vehicle_no,
+                    driver_name: item.driver_name,
+                    driver_phone: item.driver_phone,
+                    elock_no: history.data.elockNo || null,
+                    elock_assign_status: currentStatus,
+                    uploadedImageUrls: [],
+                    source: "containers",
+                    consignor: buildParty(item.consignor, isConsignorOrg),
+                    consignee: buildParty(item.consignee, isConsigneeOrg),
+                    goods_pickup:
+                        typeof item.goods_pickup === "string"
+                            ? { name: item.goods_pickup }
+                            : item.goods_pickup,
+                    goods_delivery:
+                        typeof item.goods_delivery === "string"
+                            ? { name: item.goods_delivery }
+                            : item.goods_delivery,
+                    seal_no: item.seal_no,
+                    gross_weight: item.gross_weight,
+                    lr_date: item.lr_date,
+                    createdAt: item.lr_date || latestEntry?.timestamp,
+                    updatedAt: latestEntry?.timestamp || item.lr_date,
+                    _fromTransportFallback: true,
+                });
+            }
+
+            if (recoveredJobs.length > 0) {
+                console.log(
+                    `🔗 Backend: Recovered ${recoveredJobs.length} open LR assignment(s) from client-Transport-data for IE ${ieCodeNo}`
+                );
+            }
+            return recoveredJobs;
+        } catch (err) {
+            console.warn(
+                "⚠️ Backend: Open LR fallback failed (continuing with primary data):",
+                err.message
+            );
+            return [];
+        }
+    }
+
+    /**
      * Get E-Lock assignments with complete data mapping
      * Now supports filtering by multiple IE codes
      */
@@ -293,6 +462,21 @@ class ElockApiService {
                 console.log(
                     `✅ Backend: After adding assign-others: ${jobs.length} total jobs`
                 );
+            }
+
+            // Fallback for open LRs omitted by client-elock-assign (e.g. client as consignor)
+            if (ieCodeNo && filterType !== "consignee") {
+                const fallbackJobs = await this.fetchMissingOpenAssignments({
+                    ieCodeNo,
+                    status,
+                    existingJobs: jobs,
+                    apiKey,
+                    serviceToken,
+                    authToken,
+                });
+                if (fallbackJobs.length > 0) {
+                    jobs = [...fallbackJobs, ...jobs];
+                }
             }
 
             // Apply IE code filtering if provided
