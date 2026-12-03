@@ -1,0 +1,1197 @@
+/* Vehicle GPS Tracking Modal — Phone-First Map Sheet, Desktop Sidebar, Tablet Dock */
+
+@keyframes gps-live-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes gps-beacon-ring {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+}
+
+@keyframes gps-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.gps-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: #34d399;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: gps-live-pulse 1.6s infinite;
+}
+
+/* Table & Mobile Card GPS Pill Buttons */
+.gps-track-pill {
+  cursor: pointer;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  transition: all 0.18s ease;
+  user-select: none;
+  border: 1px solid transparent;
+
+  &:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+
+  &.is-live {
+    background: #ecfdf5;
+    border-color: #6ee7b7;
+    color: #065f46;
+
+    &:hover {
+      background: #d1fae5;
+      border-color: #34d399;
+      transform: translateY(-1px);
+    }
+  }
+
+  &.is-completed {
+    background: #eff6ff;
+    border-color: #93c5fd;
+    color: #1e40af;
+
+    &:hover {
+      background: #dbeafe;
+      border-color: #60a5fa;
+      transform: translateY(-1px);
+    }
+  }
+
+  @media (max-width: 600px) {
+    padding: 6px 12px;
+    min-height: 44px;
+    border-radius: 8px;
+  }
+}
+
+/* Tap-to-copy ID Pills (Desktop header + Phone Shipment row, never truncated) */
+.gps-copy-id-btn {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: normal;
+  word-break: break-word;
+  text-align: left;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+
+  &:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(148, 163, 184, 0.65);
+  }
+
+  &:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 2px;
+  }
+
+  &.is-vehicle {
+    font-size: 0.96rem;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    padding: 3px 9px;
+  }
+
+  &.is-light {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+    color: #0f172a;
+    min-height: 44px;
+    padding: 6px 10px;
+
+    &:hover {
+      background: #e2e8f0;
+      border-color: #94a3b8;
+    }
+
+    &:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 2px;
+    }
+  }
+}
+
+/* Mapbox Custom Markers with Labels */
+.mapboxgl-marker {
+  z-index: 2;
+}
+
+.mapboxgl-marker.gps-marker-pin-root {
+  z-index: 4;
+}
+
+.gps-pin-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(6px);
+  padding: 3px 9px 3px 4px;
+  border-radius: 999px;
+  border: 1.5px solid #cbd5e1;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
+  pointer-events: auto;
+  cursor: pointer;
+
+  &.is-origin {
+    border-color: #059669;
+  }
+
+  .gps-pin-badge {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    color: #ffffff;
+    font-weight: 800;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  &.is-origin .gps-pin-badge {
+    background: linear-gradient(135deg, #059669, #047857);
+  }
+
+  .gps-pin-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #0f172a;
+    max-width: 150px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.15;
+  }
+}
+
+/* B Destination pin: label card sits ABOVE endpoint dot */
+.gps-dest-pin-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+
+  .gps-dest-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: rgba(255, 255, 255, 0.98);
+    border: 1.5px solid #dc2626;
+    border-radius: 999px;
+    padding: 3px 10px 3px 4px;
+    box-shadow: 0 5px 16px rgba(15, 23, 42, 0.26);
+
+    &.is-delivered {
+      border-color: #047857;
+    }
+  }
+
+  .gps-dest-badge {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #dc2626, #b91c1c);
+    color: #ffffff;
+    font-weight: 800;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .gps-dest-card.is-delivered .gps-dest-badge {
+    background: linear-gradient(135deg, #059669, #047857);
+  }
+
+  .gps-dest-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #0f172a;
+    max-width: 170px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .gps-dest-stem {
+    width: 2px;
+    height: 10px;
+    background: #dc2626;
+  }
+
+  .gps-dest-card.is-delivered + .gps-dest-stem {
+    background: #047857;
+  }
+
+  .gps-dest-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #dc2626;
+    border: 2px solid #ffffff;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+  }
+
+  .gps-dest-card.is-delivered ~ .gps-dest-dot {
+    background: #047857;
+  }
+}
+
+.gps-marker-truck {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  .truck-pulse-ring {
+    position: absolute;
+    inset: 2px;
+    border-radius: 50%;
+    background: rgba(16, 185, 129, 0.34);
+    animation: gps-beacon-ring 1.9s ease-out infinite;
+  }
+
+  .truck-pulse-ring-delayed {
+    position: absolute;
+    inset: 2px;
+    border-radius: 50%;
+    background: rgba(16, 185, 129, 0.22);
+    animation: gps-beacon-ring 1.9s ease-out 0.95s infinite;
+  }
+
+  .truck-rotator {
+    position: relative;
+    z-index: 2;
+    width: 34px;
+    height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    will-change: transform;
+  }
+
+  .truck-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: #0f172a;
+    border: 2.5px solid #ffffff;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.42);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #38bdf8;
+  }
+
+  &.is-live .truck-badge {
+    background: linear-gradient(135deg, #047857, #065f46);
+    color: #ffffff;
+  }
+}
+
+/* Modal Layout */
+.gps-modal-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  background: #f8fafc;
+  overflow: hidden;
+
+  @media (min-width: 1025px), (max-height: 499px) and (max-width: 960px) {
+    flex-direction: row;
+  }
+}
+
+.gps-map-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 220px;
+  min-width: 0;
+  background: #e2e8f0;
+  overflow: hidden;
+
+  @media (max-width: 600px) and (min-height: 500px) {
+    height: 100%;
+    min-height: 0;
+  }
+
+  @media (min-width: 601px) and (max-width: 1024px) and (min-height: 500px) {
+    flex: 1 1 58%;
+    min-height: 55%;
+  }
+
+  @media (max-height: 499px) and (max-width: 960px) {
+    height: 100%;
+    min-height: 0;
+  }
+
+  .gps-map-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+
+    &:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: -2px;
+    }
+  }
+}
+
+/* Phone Full-Bleed Floating Top-Left Chip & Top-Right X Button */
+.gps-phone-top-left-chip {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  left: 12px;
+  max-width: calc(100% - 76px);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+  padding: 6px 12px;
+  min-height: 44px;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.28);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  &:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 2px;
+  }
+}
+
+.gps-phone-close-btn {
+  position: absolute !important;
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  right: 12px;
+  width: 44px !important;
+  height: 44px !important;
+  z-index: 40 !important;
+  background: rgba(15, 23, 42, 0.92) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(148, 163, 184, 0.35) !important;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.28);
+
+  &:hover {
+    background: #0f172a !important;
+  }
+
+  &:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 2px;
+  }
+}
+
+/* Top-Left Status HUD */
+.gps-map-hud-top-left {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  max-width: calc(100% - 76px);
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+
+  &.is-phone-floating {
+    top: calc(env(safe-area-inset-top, 0px) + 58px);
+    max-width: calc(100% - 76px);
+  }
+
+  > * {
+    pointer-events: auto;
+  }
+}
+
+.gps-glass-pill {
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(203, 213, 225, 0.95);
+  border-radius: 10px;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.14);
+  padding: 7px 12px;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Top-Right Control Stack (shifts cleanly below 44px X button on phone) */
+.gps-map-control-stack {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(203, 213, 225, 0.95);
+  border-radius: 12px;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
+  overflow: hidden;
+
+  &.is-below-hud {
+    top: 56px;
+  }
+
+  &.is-phone-stack {
+    top: calc(env(safe-area-inset-top, 0px) + 60px);
+  }
+
+  .gps-ctrl-btn {
+    width: 38px;
+    height: 36px;
+    border: none;
+    background: transparent;
+    color: #0f172a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+    padding: 0;
+
+    @media (max-width: 600px) and (min-height: 500px) {
+      width: 44px;
+      height: 44px;
+    }
+
+    &:hover:not(:disabled) {
+      background-color: #f1f5f9;
+    }
+
+    &:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: -2px;
+      z-index: 2;
+    }
+
+    &:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    &.is-active {
+      background-color: #047857;
+      color: #ffffff;
+
+      &:hover:not(:disabled) {
+        background-color: #065f46;
+      }
+    }
+
+    &.is-active-blue {
+      background-color: #1d4ed8;
+      color: #ffffff;
+
+      &:hover:not(:disabled) {
+        background-color: #1e40af;
+      }
+    }
+  }
+
+  .gps-ctrl-divider {
+    height: 1px;
+    background: #e2e8f0;
+    width: 100%;
+  }
+}
+
+/* Telemetry Panel / Transform-Animated Bottom Sheet */
+.gps-telemetry-panel {
+  background: #ffffff;
+  border-top: 1px solid #cbd5e1;
+  display: flex;
+  flex-direction: column;
+  z-index: 25;
+  flex-shrink: 0;
+  overflow: hidden;
+
+  /* Phone Portrait (<=600px width, >=500px height): transform-based 3-snap bottom sheet */
+  @media (max-width: 600px) and (min-height: 500px) {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(100dvh - env(safe-area-inset-top, 0px) - 56px);
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 56px);
+    border-top: 1px solid #cbd5e1;
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
+    box-shadow: 0 -10px 32px rgba(15, 23, 42, 0.24);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    will-change: transform;
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+
+    &.is-dragging {
+      transition: none;
+    }
+  }
+
+  /* Phone Landscape (<500px height): Side panel instead of bottom sheet */
+  @media (max-height: 499px) and (max-width: 960px) {
+    width: 310px;
+    height: 100%;
+    border-top: none;
+    border-left: 1px solid #e2e8f0;
+    position: relative;
+    transform: none !important;
+  }
+
+  /* Tablet (601-1024px, height >= 500px) */
+  @media (min-width: 601px) and (max-width: 1024px) and (min-height: 500px) {
+    flex: 0 1 45%;
+    max-height: 45%;
+  }
+
+  /* Desktop (>= 1025px, height >= 500px) */
+  @media (min-width: 1025px) and (min-height: 500px) {
+    width: 350px;
+    height: 100%;
+    border-top: none;
+    border-left: 1px solid #e2e8f0;
+  }
+
+  .gps-tablet-replay-slot {
+    padding: 8px 12px 0;
+    flex-shrink: 0;
+    background: #ffffff;
+  }
+
+  /* Single Scrollable Container (thin scrollbar, zero nested scrollbars) */
+  .gps-panel-scroll {
+    padding: 12px 14px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+    scrollbar-width: thin;
+    scrollbar-color: #cbd5e1 transparent;
+
+    &.is-sheet-locked {
+      overflow-y: hidden;
+      padding: 6px 12px 8px;
+    }
+
+    &::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 999px;
+    }
+
+    &::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    > * {
+      flex-shrink: 0;
+    }
+
+    @media (max-width: 600px) and (min-height: 500px) {
+      padding: 8px 12px 14px;
+      gap: 10px;
+    }
+
+    @media (min-width: 1025px) {
+      padding: 14px 16px;
+      gap: 12px;
+    }
+  }
+}
+
+/* Fixed Sheet Header (~48px, never scrolls, initiates sheet drag with touch-action: none) */
+.gps-sheet-header {
+  width: 100%;
+  height: 48px;
+  min-height: 48px;
+  border: none;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+  border-top-left-radius: 16px;
+  border-top-right-radius: 16px;
+  padding: 5px 14px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  flex-shrink: 0;
+
+  &:active {
+    cursor: grabbing;
+  }
+
+  &:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: -2px;
+  }
+
+  .drawer-grip-bar {
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: #94a3b8;
+  }
+
+  .drawer-caption-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.8rem;
+    font-weight: 800;
+    color: #0f172a;
+  }
+}
+
+/* Status Summary Card */
+.gps-status-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+
+  &.is-live {
+    background: #ecfdf5;
+    border-color: #6ee7b7;
+  }
+
+  &.is-warn {
+    background: #fffbeb;
+    border-color: #fcd34d;
+  }
+
+  &.is-alert {
+    background: #fef2f2;
+    border-color: #fca5a5;
+  }
+}
+
+/* Progress & ETA Card */
+.gps-progress-card {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  .progress-track {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: visible;
+  }
+
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #059669, #10b981);
+  }
+
+  .progress-dot {
+    position: absolute;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #047857;
+    border: 2.5px solid #ffffff;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.3);
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* Vertical Trip Timeline Card */
+.gps-timeline-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  .gps-timeline-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gps-timeline-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+
+    &.is-clickable {
+      cursor: pointer;
+      border-radius: 8px;
+      padding: 2px 4px;
+      margin: 0 -4px;
+
+      &:hover {
+        background: #f1f5f9;
+      }
+
+      &:focus-visible {
+        outline: 2px solid #2563eb;
+        outline-offset: 1px;
+      }
+    }
+  }
+
+  .timeline-rail {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 22px;
+    flex-shrink: 0;
+  }
+
+  .timeline-icon-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .timeline-line {
+    width: 2px;
+    flex: 1 1 auto;
+    min-height: 14px;
+    background: #cbd5e1;
+    margin: 2px 0;
+  }
+}
+
+/* Safety & Demo Banners */
+.gps-safety-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.gps-demo-banner {
+  background: #fef3c7;
+  border: 1.5px solid #f59e0b;
+  color: #78350f;
+  border-radius: 10px;
+  padding: 7px 11px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Shipment Row inside Half Sheet */
+.gps-shipment-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Primary Action Row */
+.gps-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+
+  .gps-action-btn {
+    min-height: 36px;
+    flex: 1 1 auto;
+
+    @media (max-width: 600px) {
+      min-height: 44px;
+    }
+  }
+}
+
+/* Phone Peek Metric Chips */
+.gps-peek-chips {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+
+  .gps-peek-chip {
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 4px 6px;
+    text-align: center;
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* 4-KPI Grid */
+.gps-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+
+  @media (min-width: 601px) and (max-width: 1024px) and (min-height: 500px) {
+    grid-template-columns: repeat(4, 1fr);
+  }
+
+  @media (min-width: 1025px) {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+.gps-kpi-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+
+  .kpi-label {
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    color: #475569;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .kpi-value {
+    font-size: 0.98rem;
+    font-weight: 800;
+    color: #0f172a;
+    line-height: 1.2;
+  }
+
+  .kpi-sub {
+    font-size: 0.75rem;
+    color: #475569;
+    font-weight: 500;
+  }
+}
+
+/* Single Stacked Breakdown Bar: Moving = green, Idle = amber, Parked = neutral slate grey */
+.gps-breakdown-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  .stacked-bar-track {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+    display: flex;
+  }
+
+  .stacked-seg-moving {
+    background: #10b981;
+    height: 100%;
+  }
+
+  .stacked-seg-idle {
+    background: #f59e0b;
+    height: 100%;
+  }
+
+  .stacked-seg-parked {
+    background: #64748b;
+    height: 100%;
+  }
+
+  .stacked-legend {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .stacked-legend-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.75rem;
+    color: #334155;
+    font-weight: 600;
+    cursor: help;
+  }
+
+  .legend-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+}
+
+.gps-map-shimmer {
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 200% 100%;
+  animation: gps-shimmer 1.6s infinite linear;
+}
+
+/* Events & Collapsible Technical Cards */
+.gps-events-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+
+  .gps-events-header {
+    width: 100%;
+    min-height: 44px;
+    border: none;
+    background: transparent;
+    text-align: left;
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    user-select: none;
+
+    &:hover {
+      background: #f1f5f9;
+    }
+
+    &:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: -2px;
+    }
+  }
+
+  .gps-events-list {
+    border-top: 1px solid #e2e8f0;
+    background: #ffffff;
+
+    .gps-event-row {
+      width: 100%;
+      min-height: 44px;
+      border: none;
+      background: transparent;
+      text-align: left;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid #f1f5f9;
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+
+      &:last-child {
+        border-bottom: none;
+      }
+
+      &:hover {
+        background: #f8fafc;
+      }
+
+      &:focus-visible {
+        outline: 2px solid #2563eb;
+        outline-offset: -2px;
+      }
+    }
+  }
+}
+
+/* Playback Dock */
+.gps-playback-dock {
+  background: rgba(15, 23, 42, 0.96);
+  backdrop-filter: blur(10px);
+  color: #f8fafc;
+  padding: 9px 12px;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.2);
+
+  &.is-compact-peek {
+    padding: 5px 8px;
+    gap: 0;
+  }
+
+  .playback-controls-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .playback-times-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.75rem;
+    color: #cbd5e1;
+    font-weight: 600;
+    padding: 0 2px;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+}
+
+.gps-recenter-pill {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 18px;
+  border-radius: 999px;
+  border: 1.5px solid #34d399;
+  background: rgba(15, 23, 42, 0.94);
+  color: #ffffff;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.28);
+  transition: transform 0.15s ease, background-color 0.15s ease;
+
+  &:hover {
+    background: #0f172a;
+    transform: translateX(-50%) translateY(-1px);
+  }
+
+  &:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 2px;
+  }
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .gps-live-dot,
+  .gps-marker-truck .truck-pulse-ring,
+  .gps-marker-truck .truck-pulse-ring-delayed,
+  .gps-map-shimmer {
+    animation: none !important;
+  }
+
+  .gps-marker-truck .truck-pulse-ring,
+  .gps-marker-truck .truck-pulse-ring-delayed {
+    display: none;
+  }
+
+  .gps-telemetry-panel,
+  .gps-track-pill,
+  .gps-ctrl-btn,
+  .gps-recenter-pill,
+  .gps-event-row,
+  .gps-copy-id-btn {
+    transition: none !important;
+  }
+}

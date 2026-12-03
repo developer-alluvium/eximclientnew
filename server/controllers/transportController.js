@@ -1,6 +1,11 @@
 import axios from 'axios';
 import mongoose from 'mongoose';
 import transportAuthService from '../services/transportAuthService.js';
+import {
+  resolveVehicleImei,
+  fetchVehicleHistory,
+  openVehicleLiveStream,
+} from '../services/fleetVisionService.js';
 
 /**
  * Get client transport data from external API
@@ -68,6 +73,71 @@ export const getClientTransportData = async (req, res) => {
               item.shipping_line
             );
           });
+
+
+        // Enrich with tr_createdAt / lr_generated_at from local prdatas if not already returned by upstream API
+        for (const item of validTransportList) {
+          if (!item.lr_generated_at && item.tr_createdAt) {
+            item.lr_generated_at = item.tr_createdAt;
+          }
+        }
+
+        if (mongoose.connection && mongoose.connection.readyState === 1 && validTransportList.length > 0) {
+          try {
+            const missingLrGen = validTransportList.some(
+              (item) => !item.lr_generated_at && (item.tr_no || item.container_id)
+            );
+            if (missingLrGen) {
+              const trNos = [...new Set(validTransportList.map((i) => i.tr_no).filter(Boolean))];
+              const docNos = [...new Set(validTransportList.map((i) => i.document_no).filter(Boolean))];
+              const queryOr = [];
+              if (trNos.length > 0) queryOr.push({ "containers.tr_no": { $in: trNos } });
+              if (docNos.length > 0) queryOr.push({ pr_no: { $in: docNos } }, { document_no: { $in: docNos } });
+
+              if (queryOr.length > 0) {
+                const prDocs = await mongoose.connection.db
+                  .collection("prdatas")
+                  .find(
+                    { $or: queryOr, status: { $ne: "Deleted" } },
+                    {
+                      projection: {
+                        "containers._id": 1,
+                        "containers.tr_no": 1,
+                        "containers.tr_createdAt": 1,
+                        "containers.lr_generated_at": 1,
+                        "containers.lr_created_at": 1,
+                      },
+                    }
+                  )
+                  .toArray();
+
+                const lrTimestampByKey = new Map();
+                for (const doc of prDocs) {
+                  for (const c of doc.containers || []) {
+                    const ts = c.tr_createdAt || c.lr_generated_at || c.lr_created_at;
+                    if (!ts) continue;
+                    if (c._id) lrTimestampByKey.set(`id:${String(c._id)}`, ts);
+                    if (c.tr_no) lrTimestampByKey.set(`tr:${String(c.tr_no).trim()}`, ts);
+                  }
+                }
+
+                for (const item of validTransportList) {
+                  if (!item.lr_generated_at) {
+                    const matchedTs =
+                      (item.container_id && lrTimestampByKey.get(`id:${String(item.container_id)}`)) ||
+                      (item.tr_no && lrTimestampByKey.get(`tr:${String(item.tr_no).trim()}`));
+                    if (matchedTs) {
+                      item.tr_createdAt = item.tr_createdAt || matchedTs;
+                      item.lr_generated_at = matchedTs;
+                    }
+                  }
+                }
+              }
+            }
+          } catch (enrichErr) {
+            console.warn("Non-fatal prdatas tr_createdAt enrichment warning:", enrichErr.message);
+          }
+        }
 
         return res.status(200).json({
           success: true,
@@ -403,5 +473,136 @@ export const getTruckVahanDetails = async (req, res) => {
     });
   }
 };
+
+/**
+ * Get historical GPS route & trip summary for a vehicle from Fleet Vision
+ * Endpoint: GET /api/transport/gps/history?vehicleNo=...&start=...&end=...
+ */
+export const getVehicleGpsHistory = async (req, res) => {
+  try {
+    const { vehicleNo, imei: rawImei, start, end } = req.query;
+
+    if (!vehicleNo && !rawImei) {
+      return res.status(400).json({
+        success: false,
+        message: "vehicleNo or imei is required",
+      });
+    }
+
+    let imei = rawImei ? String(rawImei).trim() : "";
+    let vehicleMeta = null;
+
+    if (!imei) {
+      const resolved = await resolveVehicleImei(vehicleNo);
+      imei = resolved.imei;
+      vehicleMeta = resolved.vehicle;
+    }
+
+    const historyData = await fetchVehicleHistory({ imei, start, end });
+
+    return res.status(200).json({
+      success: true,
+      vehicle: vehicleMeta,
+      data: historyData,
+    });
+  } catch (error) {
+    console.error("Error fetching vehicle GPS history:", error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch vehicle GPS history",
+    });
+  }
+};
+
+/**
+ * Stream live GPS updates (SSE) for an ongoing vehicle trip from Fleet Vision
+ * Endpoint: GET /api/transport/gps/stream?vehicleNo=...&since=...
+ */
+export const streamVehicleGpsJourney = async (req, res) => {
+  const abortController = new AbortController();
+  let upstreamStream = null;
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    abortController.abort();
+    if (upstreamStream && typeof upstreamStream.destroy === "function") {
+      upstreamStream.destroy();
+    }
+  };
+
+  req.on("close", cleanup);
+
+  try {
+    const { vehicleNo, imei: rawImei, since } = req.query;
+
+    if (!vehicleNo && !rawImei) {
+      return res.status(400).json({
+        success: false,
+        message: "vehicleNo or imei is required",
+      });
+    }
+
+    const imei = rawImei
+      ? String(rawImei).trim()
+      : (await resolveVehicleImei(vehicleNo)).imei;
+
+    upstreamStream = await openVehicleLiveStream({
+      imei,
+      since,
+      signal: abortController.signal,
+    });
+
+    if (closed) {
+      cleanup();
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+
+    upstreamStream.on("data", (chunk) => {
+      if (!closed && !res.writableEnded) {
+        res.write(chunk);
+      }
+    });
+
+    upstreamStream.on("end", () => {
+      if (!closed && !res.writableEnded) {
+        res.end();
+      }
+      cleanup();
+    });
+
+    upstreamStream.on("error", (streamErr) => {
+      if (!closed) {
+        console.warn("Fleet Vision SSE stream error:", streamErr.message);
+        if (!res.writableEnded) {
+          res.write(`event: error\ndata: ${JSON.stringify({ message: streamErr.message })}\n\n`);
+          res.end();
+        }
+      }
+      cleanup();
+    });
+  } catch (error) {
+    cleanup();
+    if (!res.headersSent) {
+      return res.status(error.statusCode || 500).json({
+        success: false,
+        message: error.message || "Failed to start GPS live stream",
+      });
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+};
+
 
 

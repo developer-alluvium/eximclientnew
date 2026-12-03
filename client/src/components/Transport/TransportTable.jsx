@@ -5,6 +5,8 @@ import axios from 'axios';
 import Swal from 'sweetalert2';
 import LrEwayBillDialog from '../ewaybill/Modals/LrEwayBillDialog';
 import LiveLogisticsTrackingModal from './LiveLogisticsTrackingModal';
+import VehicleGpsTrackingModal from './VehicleGpsTrackingModal';
+import GpsFixedIcon from '@mui/icons-material/GpsFixed';
 import '../../styles/transport.scss';
 
 const formatDate = (dateVal) => {
@@ -44,6 +46,10 @@ const TransportTable = ({
   const [isTollModalOpen, setIsTollModalOpen] = useState(false);
   const [selectedTollRow, setSelectedTollRow] = useState(null);
 
+  // Vehicle GPS Tracking Modal States
+  const [isGpsModalOpen, setIsGpsModalOpen] = useState(false);
+  const [selectedGpsRow, setSelectedGpsRow] = useState(null);
+
   // Responsive Mobile Detection & Card Expand State
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' ? window.innerWidth <= 768 : false);
   const [expandedCards, setExpandedCards] = useState({});
@@ -76,6 +82,11 @@ const TransportTable = ({
   const handleOpenTollTracking = (rowItem) => {
     setSelectedTollRow(rowItem);
     setIsTollModalOpen(true);
+  };
+
+  const handleOpenGpsTracking = (rowItem) => {
+    setSelectedGpsRow(rowItem);
+    setIsGpsModalOpen(true);
   };
 
   // Tracking Status History Modal States
@@ -244,27 +255,45 @@ const TransportTable = ({
                   🚛 {veh || 'NA'}
                 </span>
                 {hasVeh && (
-                  <span
-                    onClick={() => handleOpenTollTracking(row.original)}
-                    style={{
-                      cursor: 'pointer',
-                      padding: '1px 6px',
-                      background: '#f0fdf4',
-                      border: '1px solid #86efac',
-                      borderRadius: '4px',
-                      color: '#15803d',
-                      fontSize: '0.68rem',
-                      fontWeight: 600,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 3,
-                      boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
-                      transition: 'all 0.2s'
-                    }}
-                    title="View Live Toll Booth Checkpoints & Vahan Compliance"
-                  >
-                    📍 Toll Booth
-                  </span>
+                  <>
+                    <Tooltip
+                      title={
+                        row.original.lr_completed
+                          ? "View Completed Trip GPS Route (LR Start → Offloaded)"
+                          : "Track Live Vehicle GPS (LR Start → Live)"
+                      }
+                    >
+                      <span
+                        onClick={() => handleOpenGpsTracking(row.original)}
+                        className={`gps-track-pill ${row.original.lr_completed ? 'is-completed' : 'is-live'}`}
+                      >
+                        {!row.original.lr_completed && <span className="gps-live-dot" />}
+                        <GpsFixedIcon style={{ fontSize: 13 }} />
+                        <span>{row.original.lr_completed ? 'GPS Route' : 'Live GPS'}</span>
+                      </span>
+                    </Tooltip>
+                    <span
+                      onClick={() => handleOpenTollTracking(row.original)}
+                      style={{
+                        cursor: 'pointer',
+                        padding: '1px 6px',
+                        background: '#f0fdf4',
+                        border: '1px solid #86efac',
+                        borderRadius: '4px',
+                        color: '#15803d',
+                        fontSize: '0.68rem',
+                        fontWeight: 600,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 3,
+                        boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
+                        transition: 'all 0.2s'
+                      }}
+                      title="View Live Toll Booth Checkpoints & Vahan Compliance"
+                    >
+                      📍 Toll Booth
+                    </span>
+                  </>
                 )}
               </div>
               {row.original.seal_no && row.original.seal_no !== 'NA' && (
@@ -728,20 +757,31 @@ const TransportTable = ({
 
                   {/* Card Main Body: Quick At-a-glance Info */}
                   <div className="card-body">
-                    {/* Vehicle & Toll Booth Action */}
-                    <div className="card-info-row">
+                    {/* Vehicle, GPS & Toll Booth Action */}
+                    <div className="card-info-row" style={{ flexWrap: 'wrap' }}>
                       <div className="info-item">
                         <span className="info-label">Truck:</span>
                         <span className="info-val" style={{ fontWeight: 600 }}>🚛 {veh || 'NA'}</span>
                       </div>
                       {hasVeh && (
-                        <button 
-                          type="button"
-                          className="toll-booth-btn"
-                          onClick={() => handleOpenTollTracking(row)}
-                        >
-                          📍 Toll Booth
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className={`gps-track-pill ${row.lr_completed ? 'is-completed' : 'is-live'}`}
+                            onClick={() => handleOpenGpsTracking(row)}
+                          >
+                            {!row.lr_completed && <span className="gps-live-dot" />}
+                            <GpsFixedIcon style={{ fontSize: 14 }} />
+                            <span>{row.lr_completed ? 'GPS Route' : 'Live GPS'}</span>
+                          </button>
+                          <button 
+                            type="button"
+                            className="toll-booth-btn"
+                            onClick={() => handleOpenTollTracking(row)}
+                          >
+                            📍 Toll Booth
+                          </button>
+                        </div>
                       )}
                     </div>
 
@@ -1111,6 +1151,17 @@ const TransportTable = ({
         ownHired={selectedTollRow?.own_hired}
         driverName={selectedTollRow?.driver_name}
         driverPhone={selectedTollRow?.driver_phone}
+      />
+
+      {/* Vehicle GPS Tracking Modal (Live SSE / Completed History Replay) */}
+      <VehicleGpsTrackingModal
+        open={isGpsModalOpen}
+        onClose={() => {
+          setIsGpsModalOpen(false);
+          setSelectedGpsRow(null);
+        }}
+        row={selectedGpsRow}
+        onOpenTollBooth={handleOpenTollTracking}
       />
     </div>
   );
