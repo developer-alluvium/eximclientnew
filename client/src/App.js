@@ -6,9 +6,10 @@ import {
   BrowserRouter,
   Routes,
   Route,
+  Navigate,
   useLocation,
-  useNavigate,
 } from "react-router-dom";
+import { buildLoginUrl, getFullPath, getSafeRedirectTarget } from "./utils/authRedirect";
 import LoginPage from "./pages/LoginPage";
 import UserLoginPage from "./pages/UserLoginPage";
 import UserRegistrationPage from "./pages/UserRegistrationPage";
@@ -98,35 +99,41 @@ const LayoutWrapper = ({ children }) => {
   return <>{children}</>;
 };
 
-// Protected Route component
+// Protected Route component — synchronously redirects unauthenticated users
+// while preserving the requested URL (?redirect=... and location state) for post-login navigation.
 const ProtectedRoute = ({ children, requiredAuth }) => {
-  const navigate = useNavigate();
+  const location = useLocation();
+  const fromTarget = getSafeRedirectTarget(getFullPath(location), "");
 
-  React.useEffect(() => {
-    const checkAuth = () => {
-      switch (requiredAuth) {
-        case "superadmin":
-          if (!getJsonCookie("superadmin_user")) {
-            navigate("/login", { replace: true });
-          }
-          break;
-        case "admin":
-          if (!getJsonCookie("exim_admin")) {
-            navigate("/admin/login", { replace: true });
-          }
-          break;
-        case "user":
-          if (!getJsonCookie("exim_user")) {
-            navigate("/login", { replace: true });
-          }
-          break;
-        default:
-          break;
-      }
-    };
+  if (requiredAuth === "superadmin" && !getJsonCookie("superadmin_user")) {
+    return (
+      <Navigate
+        to={buildLoginUrl("/login", location)}
+        state={fromTarget ? { from: fromTarget } : undefined}
+        replace
+      />
+    );
+  }
 
-    checkAuth();
-  }, [navigate, requiredAuth]);
+  if (requiredAuth === "admin" && !getJsonCookie("exim_admin")) {
+    return (
+      <Navigate
+        to={buildLoginUrl("/admin/login", location)}
+        state={fromTarget ? { from: fromTarget } : undefined}
+        replace
+      />
+    );
+  }
+
+  if (requiredAuth === "user" && !getJsonCookie("exim_user")) {
+    return (
+      <Navigate
+        to={buildLoginUrl("/login", location)}
+        state={fromTarget ? { from: fromTarget } : undefined}
+        replace
+      />
+    );
+  }
 
   return children;
 };
@@ -401,17 +408,31 @@ function App() {
                       path="/user-management"
                       element={(() => {
                         const user = getJsonCookie("exim_user");
-                        if (!user) return <LoginPage />;
+                        if (!user) {
+                          return (
+                            <Navigate
+                              to="/login?redirect=%2Fuser-management"
+                              state={{ from: "/user-management" }}
+                              replace
+                            />
+                          );
+                        }
 
                         try {
                           const userData = user;
                           const isAdmin =
                             userData.role === "admin" ||
                             userData.role === "superadmin";
-                          return isAdmin ? <UserManagement /> : <LoginPage />;
+                          return isAdmin ? <UserManagement /> : <Navigate to="/" replace />;
                         } catch (error) {
                           console.error("Error reading user data:", error);
-                          return <LoginPage />;
+                          return (
+                            <Navigate
+                              to="/login?redirect=%2Fuser-management"
+                              state={{ from: "/user-management" }}
+                              replace
+                            />
+                          );
                         }
                       })()}
                     />

@@ -15,7 +15,8 @@ import {
 } from "@mui/material";
 import { Visibility, VisibilityOff } from "@mui/icons-material";
 // Import Link from react-router-dom
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useLocation } from "react-router-dom";
+import { resolvePostLoginTarget } from "../utils/authRedirect";
 import { UserContext } from "../context/UserContext";
 import { logActivity } from "../utils/activityLogger";
 import "../styles/login.scss";
@@ -36,6 +37,7 @@ function LoginPage() {
   const [isSuperAdminLogin, setIsSuperAdminLogin] = useState(false);
 
   const navigate = useNavigate();
+  const location = useLocation();
   const { setUser } = useContext(UserContext);
 
   // // Updated useEffect to check for both user and superadmin sessions
@@ -79,7 +81,13 @@ function LoginPage() {
           setCookie("superadmin_token", res.data.token, 7);
           setCookie("user_access_token", res.data.token, 7);
           setJsonCookie("superadmin_user", res.data.superAdmin, 7);
-          navigate("/superadmin-dashboard", { replace: true });
+          const requestedTarget = resolvePostLoginTarget(location, "/superadmin-dashboard");
+          const superAdminTarget =
+            requestedTarget.startsWith("/superadmin") ||
+            requestedTarget.startsWith("/module-access-management")
+              ? requestedTarget
+              : "/superadmin-dashboard";
+          navigate(superAdminTarget, { replace: true });
         } else {
           // Handle User successful login
           const userData = res.data.data.user;
@@ -101,7 +109,8 @@ function LoginPage() {
           setUser(userData);
           window.dispatchEvent(new Event("exim:login"));
           window.dispatchEvent(new Event("wallet:refresh"));
-          navigate("/", { replace: true });
+          const redirectTo = resolvePostLoginTarget(location, "/");
+          navigate(redirectTo, { replace: true });
         }
       }
     } catch (err) {

@@ -20,7 +20,8 @@ import {
   Login,
   SupervisorAccount,
 } from "@mui/icons-material";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, useLocation, Link } from "react-router-dom";
+import { resolvePostLoginTarget } from "../utils/authRedirect";
 import { ThemeProvider } from "@mui/material/styles";
 import { modernTheme } from "../styles/modernTheme";
 import axios from "axios";
@@ -36,6 +37,7 @@ function UserLoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const navigate = useNavigate();
+  const location = useLocation();
 
   // State to toggle between User and SuperAdmin login
   const [isSuperAdminLogin, setIsSuperAdminLogin] = useState(false);
@@ -46,11 +48,17 @@ function UserLoginPage() {
     const userToken = getCookie("access_token");
 
     if (superAdminToken) {
-      navigate("/superadmin-dashboard", { replace: true });
+      const requestedTarget = resolvePostLoginTarget(location, "/superadmin-dashboard");
+      const superAdminTarget =
+        requestedTarget.startsWith("/superadmin") ||
+        requestedTarget.startsWith("/module-access-management")
+          ? requestedTarget
+          : "/superadmin-dashboard";
+      navigate(superAdminTarget, { replace: true });
     } else if (userToken) {
-      navigate("/user/dashboard", { replace: true });
+      navigate(resolvePostLoginTarget(location, "/user/dashboard"), { replace: true });
     }
-  }, [navigate]);
+  }, [navigate, location]);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -86,12 +94,18 @@ function UserLoginPage() {
       });
 
       if (response.data.success) {
-        if (isSuperAdminLogin) {
-          // Handle SuperAdmin successful login
-          setCookie("superadmin_token", response.data.token, 7);
-          setJsonCookie("superadmin_user", response.data.superAdmin, 7);
-          navigate("/superadmin-dashboard", { replace: true });
-        } else {
+          if (isSuperAdminLogin) {
+            // Handle SuperAdmin successful login
+            setCookie("superadmin_token", response.data.token, 7);
+            setJsonCookie("superadmin_user", response.data.superAdmin, 7);
+            const requestedTarget = resolvePostLoginTarget(location, "/superadmin-dashboard");
+            const superAdminTarget =
+              requestedTarget.startsWith("/superadmin") ||
+              requestedTarget.startsWith("/module-access-management")
+                ? requestedTarget
+                : "/superadmin-dashboard";
+            navigate(superAdminTarget, { replace: true });
+          } else {
           // Handle User successful login
           console.log("Login Response Data:", response.data);
           const { user } = response.data.data;
@@ -145,7 +159,7 @@ function UserLoginPage() {
           window.dispatchEvent(new Event("exim:login"));
           window.dispatchEvent(new Event("wallet:refresh"));
 
-          navigate("/user/dashboard", { replace: true });
+          navigate(resolvePostLoginTarget(location, "/user/dashboard"), { replace: true });
         }
       }
     } catch (err) {
