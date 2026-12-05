@@ -22,10 +22,8 @@ export const GOOGLE_DUSK_STYLES = [
   { featureType: "water", elementType: "labels.text.fill", stylers: [{ color: "#4e6d70" }] },
 ];
 
-export const GOOGLE_DAY_STYLES = [
-  { featureType: "poi.business", stylers: [{ visibility: "off" }] },
-  { featureType: "transit", elementType: "labels.icon", stylers: [{ visibility: "off" }] },
-];
+// Keep all Google Maps place/business/industrial/ICD labels visible in Day view (matching Satellite hybrid labels)
+export const GOOGLE_DAY_STYLES = [];
 
 let loadPromise = null;
 let lastAuthError = "";

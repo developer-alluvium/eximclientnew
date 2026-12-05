@@ -95,6 +95,8 @@ import LiveStatusStrip, { ReplayControlsDock } from "./gps/LiveStatusStrip";
 const SNAP_ORDER = ["peek", "half", "full"];
 const PHONE_PEEK_HEIGHT_PX = 166;
 const PHONE_TOP_CLEARANCE_PX = 56;
+// Temporarily hide the route progress % / Estimated arrival (ETA) card in the GPS drawer
+const SHOW_PROGRESS_AND_ETA_CARD = false;
 
 const collapseOneStep = (snap) => {
   if (snap === "full") return "half";
@@ -1463,13 +1465,23 @@ export default function VehicleGpsTrackingModal({
   isPlayingRef.current = isPlaying;
   replayHookApiRef.current = { resetReplayForNewLoad, syncCompletedEnd };
 
+  const isImeiMissingError = /no gps device|imei.*not found|not linked|missing.*imei/i.test(
+    errorMsg || ""
+  );
+  const hasNoGpsImei = gpsNotLinked || isImeiMissingError;
+  const hasTelemetryPoints = isCompleted ? points.length > 0 : (liveSnapshot?.count ?? 0) > 0;
+  // Do not load or render Google Maps if GPS IMEI is missing/not linked or no GPS points exist
+  const shouldRenderMap = Boolean(
+    open && !hasNoGpsImei && !errorMsg && !loading && hasTelemetryPoints
+  );
+
   useEffect(() => {
     playbackIdxForStyleRef.current = playbackIdx;
   }, [playbackIdx]);
 
-  // Initialize Google Maps once portal DOM container mounts + clean up on close/unmount
+  // Initialize Google Maps only when GPS IMEI & route telemetry are available + clean up on close/unmount
   useEffect(() => {
-    if (!open || !mapContainerEl) return undefined;
+    if (!open || !mapContainerEl || !shouldRenderMap) return undefined;
 
     let cancelled = false;
     let resizeObserver = null;
@@ -1675,7 +1687,7 @@ export default function VehicleGpsTrackingModal({
       mapRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mapContainerEl]);
+  }, [open, mapContainerEl, shouldRenderMap]);
 
   // Switch Google Map style (Day / Dusk / Satellite) instantaneously without tearing down polylines or state
   useEffect(() => {
@@ -2362,7 +2374,7 @@ export default function VehicleGpsTrackingModal({
 
   // Goods-Owner Progress & ETA Card
   const renderProgressAndEtaCard = () => {
-    if (!progressAndEta) return null;
+    if (!SHOW_PROGRESS_AND_ETA_CARD || !progressAndEta) return null;
     return (
       <div className="gps-progress-card">
         <Box display="flex" alignItems="center" justifyContent="space-between" gap={1}>
@@ -3014,17 +3026,114 @@ export default function VehicleGpsTrackingModal({
 
       {/* Main Content */}
       <div className="gps-modal-body">
-        {/* Map Stage */}
+        {/* Map Stage (map canvas & controls omitted when GPS IMEI is missing or no route exists) */}
         <div className="gps-map-stage">
-          <div
-            ref={setMapContainerEl}
-            className="gps-map-canvas"
-            tabIndex={0}
-            role="region"
-            aria-label={`Interactive GPS map for vehicle ${vehicleNo || "selected vehicle"}. ${
-              isCompleted ? "Press Space to toggle route replay." : ""
-            }`}
-          />
+          {shouldRenderMap && (
+            <>
+              <div
+                ref={setMapContainerEl}
+                className="gps-map-canvas"
+                tabIndex={0}
+                role="region"
+                aria-label={`Interactive GPS map for vehicle ${vehicleNo || "selected vehicle"}. ${
+                  isCompleted ? "Press Space to toggle route replay." : ""
+                }`}
+              />
+
+              {/* Zone 1: Single-line Bounded HUD (Removed duplicate in Phone Live mode) */}
+              {showHudPill && (
+                <div
+                  className={`gps-map-hud-top-left ${isPhoneAny ? "is-phone-floating" : ""}`}
+                >
+                  <div ref={hudPillRef} className="gps-glass-pill">
+                    <SpeedIcon sx={{ fontSize: 16, color: "#0369a1", flexShrink: 0 }} />
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        fontWeight: 700,
+                        color: "#0f172a",
+                        fontSize: "0.75rem",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      {hudText}
+                    </Typography>
+                  </div>
+                </div>
+              )}
+
+              {debugEnabled && (
+                <GpsDebugOverlay
+                  snapshot={debugSnapshot}
+                  toggles={debugToggles}
+                  onToggle={handleDebugToggle}
+                />
+              )}
+
+              {/* Zone 2: Control Stack (Below X button on Phone) */}
+              <MapControlStack
+                currentStyleLabel={currentStyleLabel}
+                onCycleStyle={() => {
+                  setMapStyle((s) => {
+                    const next =
+                      s === STREET_STYLE
+                        ? DUSK_STYLE
+                        : s === DUSK_STYLE
+                          ? SATELLITE_STYLE
+                          : STREET_STYLE;
+                    saveMapStyle(next);
+                    return next;
+                  });
+                }}
+                isCompleted={isCompleted}
+                isPlaying={isPlaying}
+                followVehicle={followVehicle}
+                onToggleFollow={() => {
+                  if (!isCompleted || isPlaying) {
+                    if (followVehicle) {
+                      setFollowVehicle(false);
+                    } else {
+                      handleResumeFollow();
+                    }
+                  } else if (activePoint && mapRef.current) {
+                    const m = mapRef.current;
+                    const nextZoom = Math.max(m.getZoom?.() ?? 12, 13);
+                    markProgrammaticMove(m, 450);
+                    m.moveCamera({
+                      center: offsetCenterForPadding(
+                        activePoint.lat,
+                        activePoint.lng,
+                        nextZoom,
+                        visibleMapPadding
+                      ),
+                      zoom: nextZoom,
+                    });
+                  }
+                }}
+                displayCount={displayCount}
+                onFitBounds={() => {
+                  if (isPlaying) setFollowVehicle(false);
+                  handleFitBounds(650);
+                }}
+                isMobile={isPhoneAny}
+                isPhonePortrait={isPhonePortrait}
+                isFullscreen={isFullscreen}
+                onToggleFullscreen={() => setIsFullscreen((f) => !f)}
+                onZoomIn={() => {
+                  const m = mapRef.current;
+                  if (m) m.setZoom((m.getZoom?.() ?? 10) + 1);
+                }}
+                onZoomOut={() => {
+                  const m = mapRef.current;
+                  if (m) m.setZoom(Math.max(3, (m.getZoom?.() ?? 10) - 1));
+                }}
+                isHudColliding={isHudColliding}
+              />
+            </>
+          )}
 
           {/* Phone Floating Top-Left Chip (Vehicle · Live/Delivered) & Top-Right 44px Close Button */}
           {isPhoneAny && (
@@ -3067,99 +3176,6 @@ export default function VehicleGpsTrackingModal({
               </IconButton>
             </>
           )}
-
-          {/* Zone 1: Single-line Bounded HUD (Removed duplicate in Phone Live mode) */}
-          {showHudPill && (
-            <div
-              className={`gps-map-hud-top-left ${isPhoneAny ? "is-phone-floating" : ""}`}
-            >
-              <div ref={hudPillRef} className="gps-glass-pill">
-                <SpeedIcon sx={{ fontSize: 16, color: "#0369a1", flexShrink: 0 }} />
-                <Typography
-                  variant="caption"
-                  sx={{
-                    fontWeight: 700,
-                    color: "#0f172a",
-                    fontSize: "0.75rem",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    fontVariantNumeric: "tabular-nums",
-                  }}
-                >
-                  {hudText}
-                </Typography>
-              </div>
-            </div>
-          )}
-
-          {debugEnabled && (
-            <GpsDebugOverlay
-              snapshot={debugSnapshot}
-              toggles={debugToggles}
-              onToggle={handleDebugToggle}
-            />
-          )}
-
-          {/* Zone 2: Control Stack (Below X button on Phone) */}
-          <MapControlStack
-            currentStyleLabel={currentStyleLabel}
-            onCycleStyle={() => {
-              setMapStyle((s) => {
-                const next =
-                  s === STREET_STYLE
-                    ? DUSK_STYLE
-                    : s === DUSK_STYLE
-                      ? SATELLITE_STYLE
-                      : STREET_STYLE;
-                saveMapStyle(next);
-                return next;
-              });
-            }}
-            isCompleted={isCompleted}
-            isPlaying={isPlaying}
-            followVehicle={followVehicle}
-            onToggleFollow={() => {
-              if (!isCompleted || isPlaying) {
-                if (followVehicle) {
-                  setFollowVehicle(false);
-                } else {
-                  handleResumeFollow();
-                }
-              } else if (activePoint && mapRef.current) {
-                const m = mapRef.current;
-                const nextZoom = Math.max(m.getZoom?.() ?? 12, 13);
-                markProgrammaticMove(m, 450);
-                m.moveCamera({
-                  center: offsetCenterForPadding(
-                    activePoint.lat,
-                    activePoint.lng,
-                    nextZoom,
-                    visibleMapPadding
-                  ),
-                  zoom: nextZoom,
-                });
-              }
-            }}
-            displayCount={displayCount}
-            onFitBounds={() => {
-              if (isPlaying) setFollowVehicle(false);
-              handleFitBounds(650);
-            }}
-            isMobile={isPhoneAny}
-            isPhonePortrait={isPhonePortrait}
-            isFullscreen={isFullscreen}
-            onToggleFullscreen={() => setIsFullscreen((f) => !f)}
-            onZoomIn={() => {
-              const m = mapRef.current;
-              if (m) m.setZoom((m.getZoom?.() ?? 10) + 1);
-            }}
-            onZoomOut={() => {
-              const m = mapRef.current;
-              if (m) m.setZoom(Math.max(3, (m.getZoom?.() ?? 10) - 1));
-            }}
-            isHudColliding={isHudColliding}
-          />
 
           {/* Floating Re-center button (Live or Replay when user pans away; hidden in Full sheet snap) */}
           {(!isCompleted || isPlaying) &&
@@ -3209,7 +3225,7 @@ export default function VehicleGpsTrackingModal({
           )}
 
           {/* Loading Shimmer Overlay (under X button) */}
-          {(loading || (!mapReady && !mapError && !errorMsg && !gpsNotLinked)) && (
+          {(loading || (shouldRenderMap && !mapReady && !mapError)) && (
             <Box
               className="gps-map-shimmer"
               role="status"
@@ -3253,7 +3269,7 @@ export default function VehicleGpsTrackingModal({
           )}
 
           {/* Honest Empty, GPS-Not-Linked, or Retryable Error State (under X button) */}
-          {!loading && (gpsNotLinked || errorMsg || displayCount === 0) && (
+          {!loading && (hasNoGpsImei || errorMsg || displayCount === 0) && (
             <Box
               role="status"
               sx={{
@@ -3283,22 +3299,24 @@ export default function VehicleGpsTrackingModal({
                 <ErrorIcon
                   sx={{
                     fontSize: 40,
-                    color: errorMsg ? "#dc2626" : "#b45309",
+                    color: errorMsg && !isImeiMissingError ? "#dc2626" : "#b45309",
                     mb: 1,
                   }}
                 />
                 <Typography variant="subtitle1" fontWeight={700} color="#0f172a">
                   {gpsNotLinked
                     ? GPS_STRINGS.states.gpsNotLinkedTitle
-                    : errorMsg
-                      ? GPS_STRINGS.states.errorTitle
-                      : tripWindow?.beforeTelemetryStart
-                        ? GPS_STRINGS.states.beforeTelemetryTitle
-                        : isCompleted &&
-                            tripWindow?.end &&
-                            Date.now() - new Date(tripWindow.end).getTime() > 60 * 24 * 60 * 60 * 1000
-                          ? GPS_STRINGS.states.noDataRetentionTitle
-                          : GPS_STRINGS.states.noDataTitle}
+                    : isImeiMissingError
+                      ? GPS_STRINGS.states.gpsImeiNotFoundTitle
+                      : errorMsg
+                        ? GPS_STRINGS.states.errorTitle
+                        : tripWindow?.beforeTelemetryStart
+                          ? GPS_STRINGS.states.beforeTelemetryTitle
+                          : isCompleted &&
+                              tripWindow?.end &&
+                              Date.now() - new Date(tripWindow.end).getTime() > 60 * 24 * 60 * 60 * 1000
+                            ? GPS_STRINGS.states.noDataRetentionTitle
+                            : GPS_STRINGS.states.noDataTitle}
                 </Typography>
                 <Typography
                   variant="body2"
@@ -3329,7 +3347,7 @@ export default function VehicleGpsTrackingModal({
                             )}
                 </Typography>
                 <Box display="flex" alignItems="center" justifyContent="center" gap={1} flexWrap="wrap">
-                  {!gpsNotLinked && !tripWindow?.beforeTelemetryStart && (
+                  {!hasNoGpsImei && !tripWindow?.beforeTelemetryStart && (
                     <Button
                       variant="contained"
                       color="primary"
@@ -3344,7 +3362,7 @@ export default function VehicleGpsTrackingModal({
                   {onOpenTollBooth && (
                     <Button
                       variant={
-                        gpsNotLinked || tripWindow?.beforeTelemetryStart
+                        hasNoGpsImei || tripWindow?.beforeTelemetryStart
                           ? "contained"
                           : "outlined"
                       }

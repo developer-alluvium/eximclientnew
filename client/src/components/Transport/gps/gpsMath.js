@@ -6,10 +6,10 @@ export const SATELLITE_STYLE = "satellite";
 export const STANDARD_FALLBACK_STYLE = "day";
 
 export const REPLAY_SPEEDS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 2, 3, 4, 5, 10];
-export const DEFAULT_REPLAY_SPEED = 1;
+export const DEFAULT_REPLAY_SPEED = 0.1;
 export const BASE_REPLAY_POINTS_PER_SEC = 4;
 
-const MAP_STYLE_STORAGE_KEY = "gpsModal.mapStyle";
+const MAP_STYLE_STORAGE_KEY = "gpsModal.mapStyleV3";
 const SELECTABLE_STYLES = [STREET_STYLE, DUSK_STYLE, SATELLITE_STYLE];
 const LEGACY_STYLE_MAP = {
   "mapbox://styles/novusha/cmrw2xtge00hf01qxhv06gnnh": STREET_STYLE,
@@ -66,6 +66,39 @@ export const MAX_RECONNECT_BACKOFF_MS = 30000;
 export const IST_TIMEZONE = "Asia/Kolkata";
 export const GPS_TELEMETRY_START_DATE_ISO = "2026-11-20T00:00:00+05:30";
 export const GPS_TELEMETRY_START_MS = new Date(GPS_TELEMETRY_START_DATE_ISO).getTime();
+export const GPS_WEEK_ROLLOVER_MS = 1024 * 7 * 24 * 60 * 60 * 1000; // 10-bit GPS week rollover (+7168 days)
+const FUTURE_ROLLOVER_THRESHOLD_MS = 365 * 24 * 60 * 60 * 1000;
+const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
+const MIN_VALID_GPS_MS = Date.UTC(2020, 0, 1);
+
+/**
+ * Normalize GPS device timestamps affected by 10-bit GPS week rollover (+1024 weeks -> ~year 2046).
+ * Returns `{ time, tMs, isFutureBeyondSkew }`.
+ */
+export const normalizeGpsTimestampMs = (rawTime, nowMs = Date.now()) => {
+  if (!rawTime) return { time: rawTime, tMs: NaN, isFutureBeyondSkew: false };
+  const rawMs = new Date(rawTime).getTime();
+  if (!Number.isFinite(rawMs)) {
+    return { time: rawTime, tMs: NaN, isFutureBeyondSkew: false };
+  }
+
+  if (rawMs > nowMs + FUTURE_ROLLOVER_THRESHOLD_MS) {
+    const shiftedMs = rawMs - GPS_WEEK_ROLLOVER_MS;
+    if (shiftedMs <= nowMs + MAX_CLOCK_SKEW_MS && shiftedMs >= MIN_VALID_GPS_MS) {
+      return {
+        time: new Date(shiftedMs).toISOString(),
+        tMs: shiftedMs,
+        isFutureBeyondSkew: false,
+      };
+    }
+  }
+
+  return {
+    time: rawTime,
+    tMs: rawMs,
+    isFutureBeyondSkew: rawMs > nowMs + MAX_CLOCK_SKEW_MS,
+  };
+};
 
 export const HEADING_MIN_SPAN_KM = 0.018;
 export const HEADING_MIN_MOVE_KM = 0.015;
@@ -698,15 +731,27 @@ export const isValidPoint = (p) => {
   );
 };
 
-/** Filter invalid/null coordinates, sort chronologically, dedupe, and drop GPS jumps (>1km/<5s). */
-export const cleanPointsSequence = (incoming, lastAcceptedPt = null) => {
+/**
+ * Filter invalid/null/out-of-window/future coordinates, normalize GPS week rollover,
+ * sort chronologically, dedupe, and drop GPS jumps (>1km/<5s).
+ */
+export const cleanPointsSequence = (incoming, lastAcceptedPt = null, windowBounds = null) => {
   if (!Array.isArray(incoming) || incoming.length === 0) return [];
+
+  const nowMs = Date.now();
+  const minMs = Number.isFinite(windowBounds?.minMs) ? windowBounds.minMs : null;
+  const maxMs = Number.isFinite(windowBounds?.maxMs) ? windowBounds.maxMs : null;
+  const rejectUnfixableFuture = windowBounds?.rejectUnfixableFuture !== false;
 
   const valid = [];
   for (const pt of incoming) {
     if (!isValidPoint(pt) || !pt.time) continue;
-    const tMs = new Date(pt.time).getTime();
-    if (isNaN(tMs)) continue;
+    const { time: normTime, tMs, isFutureBeyondSkew } = normalizeGpsTimestampMs(pt.time, nowMs);
+    if (!Number.isFinite(tMs)) continue;
+    if (rejectUnfixableFuture && isFutureBeyondSkew) continue;
+    if (minMs != null && tMs < minMs) continue;
+    if (maxMs != null && tMs > maxMs) continue;
+
     // Strip unused payload fields (e.g. fuelLevelRaw, fuelLevelLiters) to reduce JS heap footprint
     valid.push({
       lat: Number(pt.lat),
@@ -714,7 +759,7 @@ export const cleanPointsSequence = (incoming, lastAcceptedPt = null) => {
       speed: pt.speed ?? null,
       ignition: pt.ignition,
       odometer: pt.odometer ?? null,
-      time: pt.time,
+      time: normTime,
       _tMs: tMs,
     });
   }
@@ -725,7 +770,9 @@ export const cleanPointsSequence = (incoming, lastAcceptedPt = null) => {
   let prev = lastAcceptedPt
     ? {
         ...lastAcceptedPt,
-        _tMs: lastAcceptedPt._tMs ?? new Date(lastAcceptedPt.time).getTime(),
+        _tMs:
+          lastAcceptedPt._tMs ??
+          normalizeGpsTimestampMs(lastAcceptedPt.time, nowMs).tMs,
       }
     : null;
 
@@ -958,14 +1005,10 @@ export const parseFlexibleDateTime = (rawDate, rawTime) => {
     return rawDate;
   }
 
-  if (rawDate && !rawTime) {
-    const direct = new Date(rawDate);
-    if (!isNaN(direct.getTime())) return direct;
-  }
-
   const combined = [rawDate, rawTime].filter(Boolean).join(" ").trim();
   if (!combined) return null;
 
+  // Match DD/MM/YYYY or DD-MM-YYYY before Date() so "04/12/2026" is never misparsed as Apr 12 (MM/DD)
   const dmyMatch = combined.match(
     /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?/i
   );
@@ -986,6 +1029,11 @@ export const parseFlexibleDateTime = (rawDate, rawTime) => {
     const isoIst = `${year}-${pad(month + 1)}-${pad(day)}T${pad(hours)}:${pad(minutes)}:${pad(seconds)}+05:30`;
     const parsed = new Date(isoIst);
     if (!isNaN(parsed.getTime())) return parsed;
+  }
+
+  if (rawDate && !rawTime) {
+    const direct = new Date(rawDate);
+    if (!isNaN(direct.getTime())) return direct;
   }
 
   const fallback = new Date(combined);

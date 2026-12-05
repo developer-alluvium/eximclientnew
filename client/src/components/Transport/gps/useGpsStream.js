@@ -131,6 +131,7 @@ export function useGpsStream({
   const kpiDirtyRef = useRef(false);
   const liveTrackerRef = useRef(createIncrementalTracker([], null));
   const lastReceivedTimeRef = useRef(null);
+  const liveWindowMinMsRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef(null);
 
@@ -192,8 +193,18 @@ export function useGpsStream({
 
     let cancelled = false;
     const abortController = new AbortController();
+    let initialSseSettleTimer = null;
+
+    const clearInitialSseSettle = () => {
+      if (initialSseSettleTimer) {
+        clearTimeout(initialSseSettleTimer);
+        initialSseSettleTimer = null;
+      }
+    };
 
     const closeStream = () => {
+      clearInitialSseSettle();
+      liveWindowMinMsRef.current = null;
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -219,7 +230,9 @@ export function useGpsStream({
 
       const rawList = pointsRef.current;
       const lastExisting = rawList.length > 0 ? rawList[rawList.length - 1] : null;
-      const accepted = cleanPointsSequence(queued, lastExisting);
+      const accepted = cleanPointsSequence(queued, lastExisting, {
+        minMs: liveWindowMinMsRef.current,
+      });
       if (accepted.length === 0) return;
 
       const baseIndex = rawList.length;
@@ -235,7 +248,19 @@ export function useGpsStream({
 
       appendPointsToTracker(liveTrackerRef.current, accepted, false);
       lastReceivedTimeRef.current = accepted[accepted.length - 1].time;
-      kpiDirtyRef.current = true;
+
+      if (baseIndex === 0) {
+        // Immediately expose first live points to UI so "No data in this period" never overlaps the drawn route
+        clearInitialSseSettle();
+        kpiDirtyRef.current = false;
+        setLiveSnapshot(getTrackerSnapshot(liveTrackerRef.current, rawList));
+        setTripWindow((prev) =>
+          prev?.beforeTelemetryStart ? { ...prev, beforeTelemetryStart: false } : prev
+        );
+        setLoading(false);
+      } else {
+        kpiDirtyRef.current = true;
+      }
 
       const map = mapRef.current;
       if (map && mapReadyRef.current) {
@@ -428,7 +453,10 @@ export function useGpsStream({
 
             let payload = gpsRes?.data?.data || {};
             let apiSummary = payload.summary || null;
-            let initialPoints = cleanPointsSequence(payload.route || [], null);
+            let initialPoints = cleanPointsSequence(payload.route || [], null, {
+              minMs: startMs,
+              maxMs: initialEndDate.getTime(),
+            });
 
             let finalEndDate = null;
             let finalEndSource = "";
@@ -464,7 +492,10 @@ export function useGpsStream({
                   );
                   payload = exactRes.data?.data || {};
                   apiSummary = payload.summary || null;
-                  initialPoints = cleanPointsSequence(payload.route || [], null);
+                  initialPoints = cleanPointsSequence(payload.route || [], null, {
+                    minMs: startMs,
+                    maxMs: offloadMs,
+                  });
                 } else if (fetchedMs - offloadMs > 60 * 1000) {
                   initialPoints = initialPoints.filter((p) => p._tMs <= offloadMs);
                 }
@@ -496,7 +527,10 @@ export function useGpsStream({
                   );
                   payload = boundedRes.data?.data || {};
                   apiSummary = payload.summary || null;
-                  initialPoints = cleanPointsSequence(payload.route || [], null);
+                  initialPoints = cleanPointsSequence(payload.route || [], null, {
+                    minMs: startMs,
+                    maxMs: targetMs,
+                  });
                 } else {
                   initialPoints = initialPoints.filter((p) => p._tMs <= targetMs);
                 }
@@ -604,7 +638,9 @@ export function useGpsStream({
       const endDate = null;
       const endSource = "Live";
       const endIso = new Date().toISOString();
-      const isLrBeforeStorageStart = startDate.getTime() < GPS_TELEMETRY_START_MS;
+      const liveStartMs = startDate.getTime();
+      liveWindowMinMsRef.current = liveStartMs;
+      const isLrBeforeStorageStart = liveStartMs < GPS_TELEMETRY_START_MS;
       const effectiveLiveStartIso = isLrBeforeStorageStart
         ? GPS_TELEMETRY_START_DATE_ISO
         : startIso;
@@ -666,7 +702,9 @@ export function useGpsStream({
 
       const payload = gpsHistResSettled.value.data?.data || {};
       const apiSummary = payload.summary || null;
-      const initialPoints = cleanPointsSequence(payload.route || [], null);
+      const initialPoints = cleanPointsSequence(payload.route || [], null, {
+        minMs: liveStartMs,
+      });
       if (isLrBeforeStorageStart && initialPoints.length === 0) {
         setTripWindow({
           start: startDate,
@@ -696,7 +734,18 @@ export function useGpsStream({
         callbacksRef.current.updateMarkersDirect(mapRef.current, initialPoints, tipIdx, 0);
       }
 
-      setLoading(false);
+      if (initialPoints.length > 0) {
+        setLoading(false);
+      } else {
+        // Wait briefly for initial SSE journey:history/point before showing "No data in this period"
+        clearInitialSseSettle();
+        initialSseSettleTimer = setTimeout(() => {
+          initialSseSettleTimer = null;
+          if (!cancelled) {
+            setLoading(false);
+          }
+        }, 2500);
+      }
 
       const connectSseStream = (sinceIso) => {
         if (cancelled || isCompleted) return;
@@ -729,6 +778,9 @@ export function useGpsStream({
             if (Array.isArray(batch) && batch.length > 0) {
               pendingSseQueueRef.current.push(...batch);
               scheduleSseFlush();
+            } else if (pointsRef.current.length === 0) {
+              clearInitialSseSettle();
+              setLoading(false);
             }
           } catch (parseErr) {
             console.warn("Failed to parse journey:history payload:", parseErr);
@@ -756,8 +808,10 @@ export function useGpsStream({
             try {
               const errData = JSON.parse(event.data);
               if (errData?.message) {
+                clearInitialSseSettle();
                 setErrorMsg(errData.message);
                 setStreamStatus("error");
+                setLoading(false);
                 es.close();
                 eventSourceRef.current = null;
                 return;
@@ -770,6 +824,10 @@ export function useGpsStream({
           es.close();
           eventSourceRef.current = null;
           setStreamStatus("reconnecting");
+          if (pointsRef.current.length === 0) {
+            clearInitialSseSettle();
+            setLoading(false);
+          }
 
           const delayMs = Math.min(
             MAX_RECONNECT_BACKOFF_MS,
@@ -780,14 +838,14 @@ export function useGpsStream({
           reconnectTimerRef.current = setTimeout(() => {
             if (cancelled) return;
             const lastTs = lastReceivedTimeRef.current;
-            connectSseStream(lastTs || startIso);
+            connectSseStream(lastTs || effectiveLiveStartIso);
           }, delayMs);
         });
       };
 
       if (!isCompleted && !cancelled) {
         // Stream from exact last history point timestamp; cleanPointsSequence dedupes at the join
-        const sinceIso = lastReceivedTimeRef.current || startIso;
+        const sinceIso = lastReceivedTimeRef.current || effectiveLiveStartIso;
         connectSseStream(sinceIso);
       }
     };

@@ -103,6 +103,7 @@ export const GPS_STRINGS = {
     loadingMap: "Loading map…",
     usingStandardMap: "Using standard map",
     gpsNotLinkedTitle: "GPS not linked",
+    gpsImeiNotFoundTitle: "GPS IMEI not found",
     gpsNotLinkedBody: (contact) =>
       `Live tracking isn't available for this vehicle yet. Contact ${contact || "support"} for the location.`,
     noDataTitle: "No data in this period",

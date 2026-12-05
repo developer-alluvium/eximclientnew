@@ -1,7 +1,89 @@
 import axios from "axios";
 
 const IMEI_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const ROLLOVER_POSITIVE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const ROLLOVER_NEGATIVE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+export const GPS_WEEK_ROLLOVER_MS = 1024 * 7 * 24 * 60 * 60 * 1000; // 10-bit GPS week rollover (+7168 days)
+const FUTURE_ROLLOVER_THRESHOLD_MS = 365 * 24 * 60 * 60 * 1000;
+const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
+const MIN_VALID_GPS_MS = Date.UTC(2020, 0, 1);
+
 const imeiCache = new Map();
+const imeiRolloverCache = new Map();
+
+/**
+ * Fix 10-bit GPS week rollover (+1024 weeks, e.g. year 2046 when wall clock is 2026).
+ */
+export const normalizeGpsTimestampIso = (rawTime, nowMs = Date.now()) => {
+  if (!rawTime) return rawTime;
+  const tMs = new Date(rawTime).getTime();
+  if (!Number.isFinite(tMs)) return rawTime;
+
+  if (tMs > nowMs + FUTURE_ROLLOVER_THRESHOLD_MS) {
+    const shiftedMs = tMs - GPS_WEEK_ROLLOVER_MS;
+    if (shiftedMs <= nowMs + MAX_CLOCK_SKEW_MS && shiftedMs >= MIN_VALID_GPS_MS) {
+      return new Date(shiftedMs).toISOString();
+    }
+  }
+  return rawTime;
+};
+
+const normalizeAndFilterHistoryData = (data, minMs, maxMs, nowMs = Date.now()) => {
+  if (!data || typeof data !== "object") return { normalized: data, hadRollover: false };
+
+  let hadRollover = false;
+  const rawRoute = Array.isArray(data.route) ? data.route : [];
+  const filteredRoute = [];
+
+  for (const pt of rawRoute) {
+    if (!pt || !pt.time) continue;
+    const rawMs = new Date(pt.time).getTime();
+    if (!Number.isFinite(rawMs)) continue;
+
+    const normalizedTime = normalizeGpsTimestampIso(pt.time, nowMs);
+    const tMs = normalizedTime === pt.time ? rawMs : new Date(normalizedTime).getTime();
+    if (normalizedTime !== pt.time) hadRollover = true;
+
+    // Reject unfixable future timestamps or points outside requested trip window
+    if (tMs > nowMs + MAX_CLOCK_SKEW_MS) continue;
+    if (Number.isFinite(minMs) && tMs < minMs) continue;
+    if (Number.isFinite(maxMs) && tMs > maxMs) continue;
+
+    filteredRoute.push(
+      normalizedTime === pt.time ? pt : { ...pt, time: normalizedTime }
+    );
+  }
+
+  let normalizedSummary = data.summary || null;
+  if (normalizedSummary && typeof normalizedSummary === "object") {
+    const normStart = normalizedSummary.startTime
+      ? normalizeGpsTimestampIso(normalizedSummary.startTime, nowMs)
+      : normalizedSummary.startTime;
+    const normEnd = normalizedSummary.endTime
+      ? normalizeGpsTimestampIso(normalizedSummary.endTime, nowMs)
+      : normalizedSummary.endTime;
+    if (
+      normStart !== normalizedSummary.startTime ||
+      normEnd !== normalizedSummary.endTime
+    ) {
+      hadRollover = true;
+      normalizedSummary = {
+        ...normalizedSummary,
+        startTime: normStart,
+        endTime: normEnd,
+      };
+    }
+  }
+
+  return {
+    normalized: {
+      ...data,
+      route: filteredRoute,
+      summary: filteredRoute.length > 0 ? normalizedSummary : null,
+    },
+    hadRollover,
+  };
+};
 
 /**
  * Normalize vehicle registration number for consistent lookups.
@@ -124,32 +206,102 @@ export const resolveVehicleImei = async (vehicleNo) => {
 
 /**
  * Fetch historical journey route & analytics from Fleet Vision API 2.
+ * Handles hardware GPS 1024-week forward rollover (e.g. 2046 -> 2026) and filters strictly to [start, end].
  */
 export const fetchVehicleHistory = async ({ imei, start, end }) => {
   const { baseUrl, apiKey } = getFleetVisionConfig();
+  const nowMs = Date.now();
+  const startMs = start ? new Date(start).getTime() : NaN;
+  const endMs = end ? new Date(end).getTime() : NaN;
+  const effectiveEndMs = Number.isFinite(endMs) ? Math.min(endMs, nowMs + MAX_CLOCK_SKEW_MS) : nowMs;
 
-  const params = { imei };
-  if (start) params.start = start;
-  if (end) params.end = end;
+  const queryHistoryWindow = async (qStart, qEnd) => {
+    const params = { imei };
+    if (qStart) params.start = qStart;
+    if (qEnd) params.end = qEnd;
 
-  const response = await axios.get(`${baseUrl}/api/v1/history`, {
-    params,
-    headers: { "x-api-key": apiKey },
-    timeout: 25000,
-    validateStatus: () => true,
-  });
+    const response = await axios.get(`${baseUrl}/api/v1/history`, {
+      params,
+      headers: { "x-api-key": apiKey },
+      timeout: 25000,
+      validateStatus: () => true,
+    });
 
-  if (response.status >= 400) {
-    const err = new Error(
-      response.data?.error ||
-        response.data?.message ||
-        `Fleet Vision history request failed (${response.status})`
-    );
-    err.statusCode = response.status;
-    throw err;
+    if (response.status >= 400) {
+      const err = new Error(
+        response.data?.error ||
+          response.data?.message ||
+          `Fleet Vision history request failed (${response.status})`
+      );
+      err.statusCode = response.status;
+      throw err;
+    }
+
+    return response.data;
+  };
+
+  const canCheckRollover =
+    Number.isFinite(startMs) &&
+    startMs < nowMs + MAX_CLOCK_SKEW_MS &&
+    effectiveEndMs >= MIN_VALID_GPS_MS;
+
+  const cachedRollover = imeiRolloverCache.get(imei);
+  const hasFreshRolloverCache = Boolean(cachedRollover && cachedRollover.expiresAt > nowMs);
+
+  // Known +1024-week rollover device: query shifted window directly
+  if (hasFreshRolloverCache && cachedRollover.hasRollover && canCheckRollover) {
+    const shiftedStart = new Date(startMs + GPS_WEEK_ROLLOVER_MS).toISOString();
+    const shiftedEnd = new Date(effectiveEndMs + GPS_WEEK_ROLLOVER_MS).toISOString();
+    const shiftedRaw = await queryHistoryWindow(shiftedStart, shiftedEnd);
+    const { normalized } = normalizeAndFilterHistoryData(shiftedRaw, startMs, effectiveEndMs, nowMs);
+    return normalized;
   }
 
-  return response.data;
+  const rawData = await queryHistoryWindow(start, end);
+  const { normalized, hadRollover } = normalizeAndFilterHistoryData(
+    rawData,
+    startMs,
+    effectiveEndMs,
+    nowMs
+  );
+
+  if (hadRollover) {
+    imeiRolloverCache.set(imei, {
+      hasRollover: true,
+      expiresAt: nowMs + ROLLOVER_POSITIVE_TTL_MS,
+    });
+    return normalized;
+  }
+
+  if (
+    Array.isArray(normalized?.route) &&
+    normalized.route.length === 0 &&
+    canCheckRollover &&
+    !hasFreshRolloverCache
+  ) {
+    const shiftedStart = new Date(startMs + GPS_WEEK_ROLLOVER_MS).toISOString();
+    const shiftedEnd = new Date(effectiveEndMs + GPS_WEEK_ROLLOVER_MS).toISOString();
+    try {
+      const shiftedRaw = await queryHistoryWindow(shiftedStart, shiftedEnd);
+      const { normalized: shiftedNorm, hadRollover: shiftedHadRollover } =
+        normalizeAndFilterHistoryData(shiftedRaw, startMs, effectiveEndMs, nowMs);
+      if (Array.isArray(shiftedNorm?.route) && shiftedNorm.route.length > 0 && shiftedHadRollover) {
+        imeiRolloverCache.set(imei, {
+          hasRollover: true,
+          expiresAt: nowMs + ROLLOVER_POSITIVE_TTL_MS,
+        });
+        return shiftedNorm;
+      }
+      imeiRolloverCache.set(imei, {
+        hasRollover: false,
+        expiresAt: nowMs + ROLLOVER_NEGATIVE_TTL_MS,
+      });
+    } catch {
+      // Do not fail primary empty history if shifted probe fails
+    }
+  }
+
+  return normalized;
 };
 
 /**
@@ -157,9 +309,20 @@ export const fetchVehicleHistory = async ({ imei, start, end }) => {
  */
 export const openVehicleLiveStream = async ({ imei, since, signal }) => {
   const { baseUrl, apiKey } = getFleetVisionConfig();
+  const nowMs = Date.now();
 
   const params = { imei };
-  if (since) params.since = since;
+  if (since) {
+    let effectiveSince = since;
+    const cachedRollover = imeiRolloverCache.get(imei);
+    if (cachedRollover?.hasRollover && cachedRollover.expiresAt > nowMs) {
+      const sinceMs = new Date(since).getTime();
+      if (Number.isFinite(sinceMs) && sinceMs < nowMs + FUTURE_ROLLOVER_THRESHOLD_MS) {
+        effectiveSince = new Date(sinceMs + GPS_WEEK_ROLLOVER_MS).toISOString();
+      }
+    }
+    params.since = effectiveSince;
+  }
 
   const response = await axios.get(`${baseUrl}/api/v1/stream/journey`, {
     params,
