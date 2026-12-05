@@ -480,7 +480,7 @@ export const getTruckVahanDetails = async (req, res) => {
  */
 export const getVehicleGpsHistory = async (req, res) => {
   try {
-    const { vehicleNo, imei: rawImei, start, end } = req.query;
+    const { vehicleNo, imei: rawImei, start, end, compact } = req.query;
 
     if (!vehicleNo && !rawImei) {
       return res.status(400).json({
@@ -500,10 +500,32 @@ export const getVehicleGpsHistory = async (req, res) => {
 
     const historyData = await fetchVehicleHistory({ imei, start, end });
 
+    // Opt-in field trimming (compact=1) preserves response shape for all existing callers
+    let responseData = historyData;
+    if (compact === "1" && historyData && Array.isArray(historyData.route)) {
+      responseData = {
+        ...historyData,
+        route: historyData.route.map((p) => ({
+          lat: p.lat,
+          lng: p.lng,
+          speed: p.speed,
+          ignition: p.ignition,
+          odometer: p.odometer,
+          time: p.time,
+        })),
+      };
+    }
+
+    // Cache immutable completed windows strictly older than 24 hours
+    const endMs = end ? new Date(end).getTime() : NaN;
+    if (Number.isFinite(endMs) && endMs < Date.now() - 24 * 60 * 60 * 1000) {
+      res.set("Cache-Control", "private, max-age=3600");
+    }
+
     return res.status(200).json({
       success: true,
       vehicle: vehicleMeta,
-      data: historyData,
+      data: responseData,
     });
   } catch (error) {
     console.error("Error fetching vehicle GPS history:", error.message);

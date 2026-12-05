@@ -87,10 +87,7 @@ import {
   ControlCamera as ControlsIcon,
   CleaningServices as CleaningServicesIcon,
 } from "@mui/icons-material";
-import { MapContainer, TileLayer, Marker, Popup } from "react-leaflet";
-import L from "leaflet";
-import "leaflet/dist/leaflet.css";
-import truckIcon from "../assets/images/truckLong.svg";
+import ElockPointMap from "./ElockPointMap";
 import { io } from "socket.io-client";
 import { getJsonCookie } from "../../../utils/cookies";
 
@@ -1761,46 +1758,18 @@ const ElockGPSOperation = ({ isOpen, onClose, elockNo }) => {
                   <Box
                     sx={{ height: 400, borderRadius: 1, overflow: "hidden" }}
                   >
-                    <MapContainer
-                      center={[locationData.FLatitude, locationData.FLongitude]}
+                    <ElockPointMap
+                      lat={locationData.FLatitude}
+                      lng={locationData.FLongitude}
                       zoom={15}
-                      style={{ height: "100%", width: "100%" }}
-                    >
-                      <TileLayer
-                        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                      />
-                      <Marker
-                        position={[
-                          locationData.FLatitude,
-                          locationData.FLongitude,
-                        ]}
-                      // icon={customTruckIcon}
-                      >
-                        <Popup>
-                          <Box>
-                            <Typography variant="body2" fontWeight="bold">
-                              {assetData.FVehicleName}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                              E-Lock No.: {assetData.FAssetID}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                              Speed: {locationData.FSpeed} km/h
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                              Battery: {locationData.FBattery}%
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                              Status:{" "}
-                              {locationData.FOnline === 1
-                                ? "Online"
-                                : "Offline"}
-                            </Typography>
-                          </Box>
-                        </Popup>
-                      </Marker>
-                    </MapContainer>
+                      title={assetData.FVehicleName}
+                      popupLines={[
+                        `E-Lock No.: ${assetData.FAssetID}`,
+                        `Speed: ${locationData.FSpeed} km/h`,
+                        `Battery: ${locationData.FBattery}%`,
+                        `Status: ${locationData.FOnline === 1 ? "Online" : "Offline"}`,
+                      ]}
+                    />
                   </Box>
                 </Box>{" "}
                 {/* History Section */}
@@ -4318,57 +4287,19 @@ const ElockGPSOperation = ({ isOpen, onClose, elockNo }) => {
                     <Box
                       sx={{ height: 400, borderRadius: 1, overflow: "hidden" }}
                     >
-                      <MapContainer
-                        center={[
-                          locationData.FLatitude,
-                          locationData.FLongitude,
-                        ]}
+                      <ElockPointMap
+                        lat={locationData.FLatitude}
+                        lng={locationData.FLongitude}
                         zoom={15}
-                        style={{ height: "100%", width: "100%" }}
-                        key={`${locationData.FLatitude}-${locationData.FLongitude}`} // Force re-render on location change
-                      >
-                        <TileLayer
-                          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                        />
-                        <Marker
-                          position={[
-                            locationData.FLatitude,
-                            locationData.FLongitude,
-                          ]}
-                        // icon={customTruckIcon}
-                        >
-                          <Popup>
-                            <Box>
-                              <Typography variant="body2" fontWeight="bold">
-                                {assetData.FVehicleName} - LIVE
-                              </Typography>
-                              <Typography variant="caption" display="block">
-                                E-Lock No.: {assetData.FAssetID}
-                              </Typography>
-                              <Typography variant="caption" display="block">
-                                Speed: {locationData.FSpeed} km/h
-                              </Typography>
-                              <Typography variant="caption" display="block">
-                                Battery: {locationData.FBattery}%
-                              </Typography>
-                              <Typography variant="caption" display="block">
-                                Status:{" "}
-                                {locationData.FOnline === 1
-                                  ? "Online"
-                                  : "Offline"}
-                              </Typography>
-                              <Typography
-                                variant="caption"
-                                display="block"
-                                color="success.main"
-                              >
-                                🔴 LIVE TRACKING
-                              </Typography>
-                            </Box>
-                          </Popup>
-                        </Marker>
-                      </MapContainer>
+                        title={`${assetData.FVehicleName} - LIVE`}
+                        popupLines={[
+                          `E-Lock No.: ${assetData.FAssetID}`,
+                          `Speed: ${locationData.FSpeed} km/h`,
+                          `Battery: ${locationData.FBattery}%`,
+                          `Status: ${locationData.FOnline === 1 ? "Online" : "Offline"}`,
+                          "🔴 LIVE TRACKING",
+                        ]}
+                      />
                     </Box>
                   </Box>
                 )}

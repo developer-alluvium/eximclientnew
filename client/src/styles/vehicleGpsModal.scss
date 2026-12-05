@@ -1,24 +1,12 @@
 /* Vehicle GPS Tracking Modal — Phone-First Map Sheet, Desktop Sidebar, Tablet Dock */
 
-@keyframes gps-live-pulse {
+@keyframes gps-truck-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-  }
-  70% {
-    box-shadow: 0 0 0 8px rgba(16, 185, 129, 0);
+    transform: scale(0.76);
+    opacity: 0.35;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
-  }
-}
-
-@keyframes gps-beacon-ring {
-  0% {
-    transform: scale(0.8);
-    opacity: 0.9;
-  }
-  100% {
-    transform: scale(2.2);
+    transform: scale(2.05);
     opacity: 0;
   }
 }
@@ -32,66 +20,7 @@
   }
 }
 
-.gps-live-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background-color: #34d399;
-  display: inline-block;
-  flex-shrink: 0;
-  animation: gps-live-pulse 1.6s infinite;
-}
-
-/* Table & Mobile Card GPS Pill Buttons */
-.gps-track-pill {
-  cursor: pointer;
-  padding: 2px 7px;
-  border-radius: 5px;
-  font-size: 0.75rem;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
-  transition: all 0.18s ease;
-  user-select: none;
-  border: 1px solid transparent;
-
-  &:focus-visible {
-    outline: 2px solid #2563eb;
-    outline-offset: 2px;
-  }
-
-  &.is-live {
-    background: #ecfdf5;
-    border-color: #6ee7b7;
-    color: #065f46;
-
-    &:hover {
-      background: #d1fae5;
-      border-color: #34d399;
-      transform: translateY(-1px);
-    }
-  }
-
-  &.is-completed {
-    background: #eff6ff;
-    border-color: #93c5fd;
-    color: #1e40af;
-
-    &:hover {
-      background: #dbeafe;
-      border-color: #60a5fa;
-      transform: translateY(-1px);
-    }
-  }
-
-  @media (max-width: 600px) {
-    padding: 6px 12px;
-    min-height: 44px;
-    border-radius: 8px;
-  }
-}
+/* .gps-live-dot and .gps-track-pill moved to transport.scss for eager styling */
 
 /* Tap-to-copy ID Pills (Desktop header + Phone Shipment row, never truncated) */
 .gps-copy-id-btn {
@@ -154,6 +83,14 @@
 
 .mapboxgl-marker.gps-marker-pin-root {
   z-index: 4;
+}
+
+.mapboxgl-marker.gps-marker-truck-root {
+  z-index: 6;
+
+  &.is-tooltip-open {
+    z-index: 12;
+  }
 }
 
 .gps-pin-wrap {
@@ -257,6 +194,11 @@
     width: 2px;
     height: 10px;
     background: #dc2626;
+    transition: height 0.2s ease;
+  }
+
+  &.is-near-truck .gps-dest-stem {
+    height: 38px;
   }
 
   .gps-dest-card.is-delivered + .gps-dest-stem {
@@ -278,56 +220,199 @@
 }
 
 .gps-marker-truck {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
   position: relative;
   width: 48px;
-  height: 48px;
+  height: 58px;
+  min-width: 44px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  color: inherit;
+
+  &.is-render-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 6;
+    will-change: transform;
+  }
+
+  &:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 2px;
+    border-radius: 12px;
+  }
+
+  .truck-zoom-shell {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transform: scale(var(--truck-zoom-scale, 1));
+    transition: transform 0.14s ease-out;
+    pointer-events: none;
+  }
+
+  .truck-glow-aura {
+    position: absolute;
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle,
+      var(--truck-glow-color, rgba(16, 185, 129, 0.36)) 0%,
+      rgba(16, 185, 129, 0) 70%
+    );
+    pointer-events: none;
+    z-index: 0;
+  }
 
   .truck-pulse-ring {
     position: absolute;
-    inset: 2px;
+    width: 42px;
+    height: 42px;
     border-radius: 50%;
-    background: rgba(16, 185, 129, 0.34);
-    animation: gps-beacon-ring 1.9s ease-out infinite;
+    background: var(--truck-pulse-color, rgba(16, 185, 129, 0.35));
+    border: 1.5px solid var(--truck-pulse-color, rgba(16, 185, 129, 0.35));
+    pointer-events: none;
+    opacity: 0;
+    z-index: 1;
   }
 
-  .truck-pulse-ring-delayed {
-    position: absolute;
-    inset: 2px;
-    border-radius: 50%;
-    background: rgba(16, 185, 129, 0.22);
-    animation: gps-beacon-ring 1.9s ease-out 0.95s infinite;
+  &[data-state="moving"]:not([data-no-heading="true"]) .truck-pulse-ring {
+    animation: gps-truck-pulse 2s ease-out infinite;
+  }
+
+  &[data-state="stopped"]:not([data-no-heading="true"]) .truck-pulse-ring {
+    animation: gps-truck-pulse 3s ease-out infinite;
+  }
+
+  &[data-state="no_signal"] .truck-glow-aura,
+  &[data-state="no_signal"] .truck-pulse-ring,
+  &[data-state="delivered"] .truck-glow-aura,
+  &[data-state="delivered"] .truck-pulse-ring,
+  &[data-no-heading="true"] .truck-glow-aura,
+  &[data-no-heading="true"] .truck-pulse-ring {
+    display: none;
   }
 
   .truck-rotator {
     position: relative;
     z-index: 2;
-    width: 34px;
-    height: 34px;
+    width: 22px;
+    height: 52px;
     display: flex;
     align-items: center;
     justify-content: center;
     will-change: transform;
+    pointer-events: none;
+
+    @media (max-width: 600px) {
+      width: 20px;
+      height: 46px;
+    }
   }
 
-  .truck-badge {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    background: #0f172a;
-    border: 2.5px solid #ffffff;
-    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.42);
-    display: flex;
+  .truck-headlight-cone {
+    display: none;
+    position: absolute;
+    bottom: calc(100% - 7px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: 30px;
+    height: 24px;
+    background: radial-gradient(
+      ellipse at 50% 100%,
+      rgba(236, 253, 245, 0.42) 0%,
+      rgba(167, 243, 208, 0.14) 56%,
+      rgba(16, 185, 129, 0) 100%
+    );
+    clip-path: polygon(34% 100%, 66% 100%, 100% 0%, 0% 0%);
+    pointer-events: none;
+  }
+
+  &[data-state="moving"]:not([data-no-heading="true"]) .truck-headlight-cone {
+    display: block;
+  }
+
+  .truck-svg-host {
+    width: 100%;
+    height: 100%;
+    display: block;
+    filter: drop-shadow(0 2px 5px rgba(15, 23, 42, 0.56));
+  }
+
+  .truck-last-seen-label {
+    display: none;
+    position: absolute;
+    top: calc(100% - 2px);
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    background: rgba(15, 23, 42, 0.92);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    line-height: 1.25;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.34);
+    pointer-events: none;
+  }
+
+  &[data-state="no_signal"] .truck-last-seen-label.has-text {
+    display: inline-block;
+  }
+
+  .truck-tooltip {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    background: rgba(15, 23, 42, 0.96);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 0.74rem;
+    line-height: 1.28;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.38);
+    pointer-events: none;
+    flex-direction: column;
     align-items: center;
-    justify-content: center;
-    color: #38bdf8;
+    gap: 1px;
+
+    .truck-tooltip-veh {
+      font-weight: 800;
+      letter-spacing: 0.25px;
+      color: #ffffff;
+    }
+
+    .truck-tooltip-time {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
   }
 
-  &.is-live .truck-badge {
-    background: linear-gradient(135deg, #047857, #065f46);
-    color: #ffffff;
+  &.is-gl-symbol .truck-glow-aura,
+  &.is-gl-symbol .truck-rotator {
+    opacity: 0;
+  }
+
+  &.is-tooltip-open .truck-tooltip {
+    display: flex;
   }
 }
 
@@ -354,6 +439,7 @@
   min-width: 0;
   background: #e2e8f0;
   overflow: hidden;
+  contain: layout style;
 
   @media (max-width: 600px) and (min-height: 500px) {
     height: 100%;
@@ -375,6 +461,7 @@
     inset: 0;
     width: 100%;
     height: 100%;
+    contain: layout style;
 
     &:focus-visible {
       outline: 2px solid #2563eb;
@@ -862,19 +949,6 @@
   color: #334155;
 }
 
-.gps-demo-banner {
-  background: #fef3c7;
-  border: 1.5px solid #f59e0b;
-  color: #78350f;
-  border-radius: 10px;
-  padding: 7px 11px;
-  font-size: 0.75rem;
-  font-weight: 800;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
 /* Shipment Row inside Half Sheet */
 .gps-shipment-card {
   background: #f8fafc;
@@ -918,6 +992,7 @@
     font-size: 0.75rem;
     font-weight: 700;
     color: #0f172a;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -964,6 +1039,7 @@
     font-weight: 800;
     color: #0f172a;
     line-height: 1.2;
+    font-variant-numeric: tabular-nums;
   }
 
   .kpi-sub {
@@ -1104,7 +1180,7 @@
   }
 }
 
-/* Playback Dock */
+/* Playback Dock (fixed geometry + tabular numerals to eliminate 10Hz layout jitter) */
 .gps-playback-dock {
   background: rgba(15, 23, 42, 0.96);
   backdrop-filter: blur(10px);
@@ -1114,6 +1190,7 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  font-variant-numeric: tabular-nums;
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.2);
 
   &.is-compact-peek {
@@ -1134,9 +1211,26 @@
     font-size: 0.75rem;
     color: #cbd5e1;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
     padding: 0 2px;
     gap: 6px;
-    flex-wrap: wrap;
+    min-height: 18px;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    overflow: hidden;
+
+    .playback-time-edge {
+      min-width: 68px;
+      flex-shrink: 0;
+    }
+
+    .playback-time-mid {
+      flex: 1 1 auto;
+      min-width: 96px;
+      text-align: center;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
 }
 
@@ -1172,18 +1266,16 @@
   }
 }
 
-/* Reduced motion */
+/* Reduced motion: disable pulse animation, keep soft static glow only */
 @media (prefers-reduced-motion: reduce) {
   .gps-live-dot,
   .gps-marker-truck .truck-pulse-ring,
-  .gps-marker-truck .truck-pulse-ring-delayed,
   .gps-map-shimmer {
     animation: none !important;
   }
 
-  .gps-marker-truck .truck-pulse-ring,
-  .gps-marker-truck .truck-pulse-ring-delayed {
-    display: none;
+  .gps-marker-truck .truck-pulse-ring {
+    display: none !important;
   }
 
   .gps-telemetry-panel,
@@ -1191,7 +1283,9 @@
   .gps-ctrl-btn,
   .gps-recenter-pill,
   .gps-event-row,
-  .gps-copy-id-btn {
+  .gps-copy-id-btn,
+  .gps-marker-truck .truck-zoom-shell,
+  .gps-dest-pin-stack .gps-dest-stem {
     transition: none !important;
   }
 }

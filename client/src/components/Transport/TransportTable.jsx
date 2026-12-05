@@ -1,13 +1,15 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, Suspense, lazy, useCallback } from 'react';
 import { Tag, Pagination, Spin, Empty, Tooltip, Modal, Timeline } from 'antd';
 import ColumnSettingsModal from './ColumnSettingsModal';
 import axios from 'axios';
 import Swal from 'sweetalert2';
 import LrEwayBillDialog from '../ewaybill/Modals/LrEwayBillDialog';
 import LiveLogisticsTrackingModal from './LiveLogisticsTrackingModal';
-import VehicleGpsTrackingModal from './VehicleGpsTrackingModal';
 import GpsFixedIcon from '@mui/icons-material/GpsFixed';
 import '../../styles/transport.scss';
+
+const loadVehicleGpsModal = () => import('./VehicleGpsTrackingModal');
+const VehicleGpsTrackingModal = lazy(loadVehicleGpsModal);
 
 const formatDate = (dateVal) => {
   if (!dateVal) return '';
@@ -48,6 +50,7 @@ const TransportTable = ({
 
   // Vehicle GPS Tracking Modal States
   const [isGpsModalOpen, setIsGpsModalOpen] = useState(false);
+  const [hasMountedGpsModal, setHasMountedGpsModal] = useState(false);
   const [selectedGpsRow, setSelectedGpsRow] = useState(null);
 
   // Responsive Mobile Detection & Card Expand State
@@ -84,10 +87,20 @@ const TransportTable = ({
     setIsTollModalOpen(true);
   };
 
+  const handlePreloadGpsChunk = useCallback(() => {
+    loadVehicleGpsModal();
+  }, []);
+
   const handleOpenGpsTracking = (rowItem) => {
+    setHasMountedGpsModal(true);
     setSelectedGpsRow(rowItem);
     setIsGpsModalOpen(true);
   };
+
+  const handleCloseGpsModal = useCallback(() => {
+    setIsGpsModalOpen(false);
+    setSelectedGpsRow(null);
+  }, []);
 
   // Tracking Status History Modal States
   const [isTrackingModalOpen, setIsTrackingModalOpen] = useState(false);
@@ -257,20 +270,25 @@ const TransportTable = ({
                 {hasVeh && (
                   <>
                     <Tooltip
+                      trigger="hover"
+                      mouseEnterDelay={0.35}
                       title={
                         row.original.lr_completed
                           ? "View Completed Trip GPS Route (LR Start → Offloaded)"
                           : "Track Live Vehicle GPS (LR Start → Live)"
                       }
                     >
-                      <span
+                      <button
+                        type="button"
+                        onMouseEnter={handlePreloadGpsChunk}
+                        onFocus={handlePreloadGpsChunk}
                         onClick={() => handleOpenGpsTracking(row.original)}
                         className={`gps-track-pill ${row.original.lr_completed ? 'is-completed' : 'is-live'}`}
                       >
                         {!row.original.lr_completed && <span className="gps-live-dot" />}
                         <GpsFixedIcon style={{ fontSize: 13 }} />
                         <span>{row.original.lr_completed ? 'GPS Route' : 'Live GPS'}</span>
-                      </span>
+                      </button>
                     </Tooltip>
                     <span
                       onClick={() => handleOpenTollTracking(row.original)}
@@ -557,7 +575,7 @@ const TransportTable = ({
         ),
       },
     ],
-    []
+    [handlePreloadGpsChunk]
   );
 
   // Determine Visible Columns based on Order
@@ -768,6 +786,8 @@ const TransportTable = ({
                           <button
                             type="button"
                             className={`gps-track-pill ${row.lr_completed ? 'is-completed' : 'is-live'}`}
+                            onMouseEnter={handlePreloadGpsChunk}
+                            onFocus={handlePreloadGpsChunk}
                             onClick={() => handleOpenGpsTracking(row)}
                           >
                             {!row.lr_completed && <span className="gps-live-dot" />}
@@ -1153,16 +1173,35 @@ const TransportTable = ({
         driverPhone={selectedTollRow?.driver_phone}
       />
 
-      {/* Vehicle GPS Tracking Modal (Live SSE / Completed History Replay) */}
-      <VehicleGpsTrackingModal
-        open={isGpsModalOpen}
-        onClose={() => {
-          setIsGpsModalOpen(false);
-          setSelectedGpsRow(null);
-        }}
-        row={selectedGpsRow}
-        onOpenTollBooth={handleOpenTollTracking}
-      />
+      {/* Vehicle GPS Tracking Modal (Code-split & lazy-loaded on hover/click) */}
+      {(hasMountedGpsModal || isGpsModalOpen) && (
+        <Suspense
+          fallback={
+            isGpsModalOpen ? (
+              <div
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  zIndex: 1400,
+                  background: 'rgba(15, 23, 42, 0.55)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Spin size="large" tip="Opening GPS Map..." />
+              </div>
+            ) : null
+          }
+        >
+          <VehicleGpsTrackingModal
+            open={isGpsModalOpen}
+            onClose={handleCloseGpsModal}
+            row={selectedGpsRow}
+            onOpenTollBooth={handleOpenTollTracking}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

@@ -102,7 +102,6 @@ export const GPS_STRINGS = {
   states: {
     loadingMap: "Loading map…",
     usingStandardMap: "Using standard map",
-    demoBanner: "DEMO DATA — Sample GPS feed shown in development mode only",
     gpsNotLinkedTitle: "GPS not linked",
     gpsNotLinkedBody: (contact) =>
       `Live tracking isn't available for this vehicle yet. Contact ${contact || "support"} for the location.`,

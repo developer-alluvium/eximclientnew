@@ -19,6 +19,7 @@ export default function MapControlStack({
   currentStyleLabel,
   onCycleStyle,
   isCompleted,
+  isPlaying = false,
   followVehicle,
   onToggleFollow,
   displayCount,
@@ -31,13 +32,14 @@ export default function MapControlStack({
   onZoomOut,
   isHudColliding = false,
 }) {
-  const locateLabel = !isCompleted
+  const canFollow = !isCompleted || isPlaying;
+  const locateLabel = canFollow
     ? followVehicle
-      ? "Following Live Vehicle (Click to unlock)"
-      : "Follow Live Vehicle"
+      ? "Following Vehicle (Click to unlock)"
+      : "Re-center & Follow Vehicle"
     : "Center on Vehicle";
 
-  const showFollowOnPhone = !isPhonePortrait || !isCompleted;
+  const showFollowOnPhone = !isPhonePortrait || canFollow;
 
   return (
     <div
@@ -78,9 +80,9 @@ export default function MapControlStack({
           <Tooltip title={locateLabel} placement="left">
             <button
               type="button"
-              className={`gps-ctrl-btn ${!isCompleted && followVehicle ? "is-active" : ""}`}
+              className={`gps-ctrl-btn ${canFollow && followVehicle ? "is-active" : ""}`}
               aria-label={locateLabel}
-              aria-pressed={!isCompleted ? followVehicle : undefined}
+              aria-pressed={canFollow ? followVehicle : undefined}
               disabled={displayCount === 0}
               onClick={onToggleFollow}
             >

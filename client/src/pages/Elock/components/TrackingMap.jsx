@@ -5,9 +5,11 @@ import React, {
   useCallback,
   useRef,
 } from "react";
-// eslint-disable-next-line import/no-webpack-loader-syntax
-import mapboxgl from "!mapbox-gl";
-import "mapbox-gl/dist/mapbox-gl.css";
+import {
+  loadGoogleMapsApi,
+  createGoogleHtmlMarker,
+  getGoogleMapOptionsForStyle,
+} from "../../../utils/googleMapsLoader";
 // import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 // import PauseIcon from "@mui/icons-material/Pause";
 import StopIcon from "@mui/icons-material/Stop";
@@ -79,8 +81,7 @@ const TOKEN_ID = "e36d2589-9dc3-4302-be7d-dc239af1846c";
 const ADMIN_API_URL = "https://icloud.assetscontrols.com:3443/OpenApi/Admin";
 const LBS_API_URL = "https://icloud.assetscontrols.com:3443/OpenApi/LBS";
 
-// Custom numbered marker element for Mapbox
-mapboxgl.accessToken = process.env.REACT_APP_MAPBOX_ACCESS_TOKEN;
+// Google Maps marker HTML helpers
 
 const createNumberElement = (number, isFirst = false, isLast = false) => {
   const el = document.createElement("div");
@@ -90,12 +91,20 @@ const createNumberElement = (number, isFirst = false, isLast = false) => {
   return el;
 };
 
-// Custom truck icon element for Mapbox
+// Custom truck icon element for Google Maps OverlayView
 const createTruckElement = () => {
   const el = document.createElement("div");
   el.className = "custom-truck-marker";
   el.innerHTML = `<div class="truck-icon"><img src=${truckIcon} alt="truck" style="width: 100%; height: 100%; object-fit: contain;" /></div>`;
   return el;
+};
+
+const setOverlayTruckRotation = (overlay, deg = 0) => {
+  const el = overlay?.getElement?.();
+  const iconEl = el?.querySelector?.(".truck-icon");
+  if (iconEl) {
+    iconEl.style.transform = `rotate(${Number(deg) || 0}deg)`;
+  }
 };
 
 // Custom destination icon element for Mapbox
@@ -202,7 +211,7 @@ const TrackingMap = ({
 
   const [showPath, setShowPath] = useState(true);
   const [is3DMode, setIs3DMode] = useState(false);
-  const [mapStyle, setMapStyle] = useState("mapbox://styles/novusha/cmrufice400dv01qz7jnq9hhu");
+  const [mapStyle, setMapStyle] = useState("dusk");
   const [loading, setLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [currentLoading, setCurrentLoading] = useState(false);
@@ -235,10 +244,13 @@ const TrackingMap = ({
   const countdownRef = useRef(null);
   const mapKeyRef = useRef(0);
 
-  // Mapbox refs
+  // Google Maps refs
   const mapContainerRef = useRef(null);
+  const googleMapsApiRef = useRef(null);
   const mapboxMap = useRef(null);
   const mapboxMarkers = useRef([]);
+  const routeLineBgRef = useRef(null);
+  const routeLineRef = useRef(null);
   const truckMarkerRef = useRef(null);
   const liveTruckMarkerRef = useRef(null);
   const liveTruckAnimationRef = useRef(null);
@@ -255,19 +267,23 @@ const TrackingMap = ({
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const playbackTimeoutRef = useRef(null);
 
-  // Cleanup Mapbox
+  // Cleanup Google Maps
   useEffect(() => {
     return () => {
       if (flatTruckMarkerRef.current) {
         flatTruckMarkerRef.current.remove();
         flatTruckMarkerRef.current = null;
       }
+      routeLineBgRef.current?.setMap?.(null);
+      routeLineRef.current?.setMap?.(null);
+      routeLineBgRef.current = null;
+      routeLineRef.current = null;
       if (mapboxMap.current) {
-        mapboxMap.current.remove();
+        googleMapsApiRef.current?.event?.clearInstanceListeners?.(mapboxMap.current);
         mapboxMap.current = null;
       }
       clearTimeout(playbackTimeoutRef.current);
-    }
+    };
   }, []);
 
   useEffect(() => {
@@ -549,8 +565,14 @@ const TrackingMap = ({
       loadData();
     } else if (!isOpen) {
       // Clear cache and instances when modal is closed
+      routeLineBgRef.current?.setMap?.(null);
+      routeLineRef.current?.setMap?.(null);
+      routeLineBgRef.current = null;
+      routeLineRef.current = null;
+      flatTruckMarkerRef.current?.remove?.();
+      flatTruckMarkerRef.current = null;
       if (mapboxMap.current) {
-        mapboxMap.current.remove();
+        googleMapsApiRef.current?.event?.clearInstanceListeners?.(mapboxMap.current);
         mapboxMap.current = null;
       }
       mapboxMarkers.current.forEach((m) => m.remove());
@@ -824,202 +846,66 @@ const TrackingMap = ({
     }));
   }, [sortedData]);
 
-  // Initialize Mapbox map
-  // 1. Initialize Mapbox EXACTLY ONCE
+  // 1. Initialize Google Maps ONCE when container + data are ready
   useEffect(() => {
-    if (!mapContainerRef.current) return;
-    if (sortedData.length === 0) return;
+    if (!mapContainerRef.current) return undefined;
+    if (sortedData.length === 0) return undefined;
+    if (mapboxMap.current) return undefined;
 
-    if (!mapboxMap.current) {
-      mapboxMap.current = new mapboxgl.Map({
-        container: mapContainerRef.current,
-        style: mapStyle,
-        center: [Number(sortedData[0].Lon), Number(sortedData[0].Lat)],
-        zoom: 15.5,
-        pitch: 60,
-        bearing: -17.6,
-        antialias: true
-      });
+    let cancelled = false;
+    loadGoogleMapsApi(process.env.REACT_APP_GOOGLE_MAPS_API_KEY)
+      .then((gMaps) => {
+        if (cancelled || !mapContainerRef.current || mapboxMap.current) return;
 
-      mapboxMap.current.addControl(new mapboxgl.NavigationControl(), 'top-right');
+        googleMapsApiRef.current = gMaps;
+        const map = new gMaps.Map(mapContainerRef.current, {
+          center: { lat: Number(sortedData[0].Lat), lng: Number(sortedData[0].Lon) },
+          zoom: 15,
+          ...getGoogleMapOptionsForStyle(mapStyle),
+          gestureHandling: "greedy",
+          streetViewControl: false,
+          mapTypeControl: false,
+          fullscreenControl: true,
+        });
+        mapboxMap.current = map;
 
-      mapboxMap.current.on("load", () => {
-        const map = mapboxMap.current;
-        if (map) {
-          try {
-            // Load 3D model
-            if (!map.hasModel || !map.hasModel('container')) {
-              try {
-                map.addModel('container', '/container.glb');
-              } catch (e) {}
-            }
+        map.addListener("dragstart", () => {
+          setIsLockedToTarget(false);
+          isFollowingCenter.current = false;
+        });
+        map.addListener("zoom_changed", () => {
+          isDefaultCamera.current = false;
+        });
 
-            // Add source for the model
-            if (!map.getSource('container-source')) {
-              map.addSource('container-source', {
-                type: 'geojson',
-                data: {
-                  type: 'Feature',
-                  properties: { rotation: [0, 0, ((sortedData[0]?.Dir || 0) + 180) % 360] },
-                  geometry: {
-                    type: 'Point',
-                    coordinates: [Number(sortedData[0].Lon), Number(sortedData[0].Lat)]
-                  }
-                }
-              });
-            }
-
-            // Add layer for the model
-            if (!map.getLayer('container-model-layer')) {
-              map.addLayer({
-                id: 'container-model-layer',
-                type: 'model',
-                source: 'container-source',
-                layout: {
-                  'model-id': 'container'
-                },
-                paint: {
-                  'model-rotation': ['get', 'rotation'],
-                  'model-scale': [
-                    'interpolate',
-                    ['linear'],
-                    ['zoom'],
-                    2, [150000, 150000, 150000],
-                    4, [35000, 35000, 35000],
-                    6, [8500, 8500, 8500],
-                    8, [2200, 2200, 2200],
-                    10, [550, 550, 550],
-                    12, [140, 140, 140],
-                    14, [35, 35, 35],
-                    16, [9, 9, 9],
-                    18, [2.5, 2.5, 2.5],
-                    20, [1.5, 1.5, 1.5]
-                  ]
-                }
-              });
-            }
-
-            // Add 3D Terrain
-            if (!map.getSource('mapbox-dem')) {
-              map.addSource('mapbox-dem', {
-                'type': 'raster-dem',
-                'url': 'mapbox://mapbox.mapbox-terrain-dem-v1',
-                'tileSize': 512,
-                'maxzoom': 14
-              });
-            }
-            map.setTerrain({ 'source': 'mapbox-dem', 'exaggeration': 1.5 });
-
-            // Add Atmospheric Sky
-            if (!map.getLayer('sky')) {
-              map.addLayer({
-                'id': 'sky',
-                'type': 'sky',
-                'paint': {
-                  'sky-type': 'atmosphere',
-                  'sky-atmosphere-sun': [0.0, 90.0],
-                  'sky-atmosphere-sun-intensity': 15
-                }
-              });
-            }
-
-            // Add 3D Building Extrusion
-            const style = map.getStyle();
-            const layers = (style && style.layers) || [];
-            const labelLayerId = layers.find(
-              (layer) => layer.type === 'symbol' && layer.layout && layer.layout['text-field']
-            )?.id;
-
-            map.on('dragstart', (e) => {
-              if (e.originalEvent) {
-                setIsLockedToTarget(false);
-                isFollowingCenter.current = false;
-              }
-            });
-            map.on('zoomstart', (e) => {
-              if (e.originalEvent) {
-                setIsLockedToTarget(false);
-                isDefaultCamera.current = false;
-              }
-            });
-            map.on('pitchstart', (e) => {
-              if (e.originalEvent) {
-                isDefaultCamera.current = false;
-              }
-            });
-            map.on('rotatestart', (e) => {
-              if (e.originalEvent) {
-                isDefaultCamera.current = false;
-              }
-            });
-
-            if (map.getSource('composite') && !map.getLayer('3d-buildings')) {
-              map.addLayer({
-                'id': '3d-buildings',
-                'source': 'composite',
-                'source-layer': 'building',
-                'filter': ['==', 'extrude', 'true'],
-                'type': 'fill-extrusion',
-                'minzoom': 15,
-                'paint': {
-                  'fill-extrusion-color': '#aaa',
-                  'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 15, 0, 15.05, ['get', 'height']],
-                  'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 15, 0, 15.05, ['get', 'min_height']],
-                  'fill-extrusion-opacity': 0.6
-                }
-              }, labelLayerId);
-            }
-          } catch (error) {
-            console.error("Error loading 3D terrain/sky/buildings layers:", error);
-          }
-        }
-
-        // Create flat 2D truck marker (hidden by default in 3D mode)
         if (!flatTruckMarkerRef.current) {
           const truckEl = createTruckElement();
-          truckEl.style.display = 'none'; // hidden in 3D mode
-          flatTruckMarkerRef.current = new mapboxgl.Marker({ element: truckEl, rotationAlignment: 'map' })
-            .setLngLat([Number(sortedData[0].Lon), Number(sortedData[0].Lat)])
-            .setRotation(Number(sortedData[0]?.Dir || 0))
-            .addTo(map);
+          flatTruckMarkerRef.current = createGoogleHtmlMarker(gMaps, map, {
+            element: truckEl,
+            lat: Number(sortedData[0].Lat),
+            lng: Number(sortedData[0].Lon),
+            anchor: "center",
+            zIndex: 30,
+          });
+          setOverlayTruckRotation(flatTruckMarkerRef.current, Number(sortedData[0]?.Dir || 0));
         }
 
         handleBoundsSet();
-
-        // TELL REACT THE MAP IS READY! 
         setMapLoaded(true);
+      })
+      .catch((err) => {
+        console.error("Failed to initialize Elock Google Map:", err);
       });
-    }
-  }, [sortedData, mapStyle]); // We no longer need updateMapboxData here
 
-  // Toggle 2D / 3D mode
+    return () => {
+      cancelled = true;
+    };
+  }, [sortedData, mapStyle, handleBoundsSet]);
+
+  // Toggle 2D / 3D perspective tilt cleanly on Google Maps
   useEffect(() => {
     const map = mapboxMap.current;
     if (!map || !mapLoaded) return;
-
-    const layersToToggle = ['3d-buildings', 'sky', 'container-model-layer'];
-
-    if (is3DMode) {
-      map.setMaxPitch(85);
-      map.easeTo({ pitch: 60, duration: 500 });
-      map.dragRotate.enable();
-      layersToToggle.forEach(id => {
-        if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'visible');
-      });
-      if (flatTruckMarkerRef.current) {
-        flatTruckMarkerRef.current.getElement().style.display = 'none';
-      }
-    } else {
-      map.setMaxPitch(0);
-      map.easeTo({ pitch: 0, bearing: 0, duration: 500 });
-      map.dragRotate.enable(); // Allow 2D rotation
-      layersToToggle.forEach(id => {
-        if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
-      });
-      if (flatTruckMarkerRef.current) {
-        flatTruckMarkerRef.current.getElement().style.display = '';
-      }
-    }
+    map.setTilt(is3DMode ? 45 : 0);
   }, [is3DMode, mapLoaded]);
 
   // 2. Draw Data whenever the Map is loaded OR data changes
@@ -1031,78 +917,60 @@ const TrackingMap = ({
 
   const updateMapboxData = () => {
     const map = mapboxMap.current;
-    if (!map) return;
+    const gMaps = googleMapsApiRef.current;
+    if (!map || !gMaps) return;
 
-    // if (!map.isStyleLoaded()) {
-    //     map.off('style.load', updateMapboxData);
-    //     map.once('style.load', updateMapboxData);
-    //     return;
-    // }
+    const pathCoords = sortedData.map((p) => ({ lat: Number(p.Lat), lng: Number(p.Lon) }));
 
-    const coordinates = sortedData.map(p => [Number(p.Lon), Number(p.Lat)]);
-    const geojson = {
-      type: "Feature",
-      properties: {},
-      geometry: {
-        type: "LineString",
-        coordinates: coordinates
-      }
-    };
-
-    if (map.getSource('route')) {
-      map.getSource('route').setData(geojson);
+    if (!routeLineBgRef.current) {
+      routeLineBgRef.current = new gMaps.Polyline({
+        map,
+        path: pathCoords,
+        strokeColor: "#0D47A1",
+        strokeOpacity: 0.8,
+        strokeWeight: 10,
+        clickable: false,
+        visible: showPath,
+        zIndex: 1,
+      });
+      routeLineRef.current = new gMaps.Polyline({
+        map,
+        path: pathCoords,
+        strokeColor: "#2196F3",
+        strokeOpacity: 0.9,
+        strokeWeight: 7.5,
+        clickable: false,
+        visible: showPath,
+        zIndex: 2,
+      });
     } else {
-      map.addSource('route', {
-        type: 'geojson',
-        data: geojson
-      });
-
-      map.addLayer({
-        id: 'route-line-bg',
-        type: 'line',
-        source: 'route',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: { 'line-color': '#0D47A1', 'line-width': 10, 'line-opacity': 0.8 }
-      });
-      map.addLayer({
-        id: 'route-line',
-        type: 'line',
-        source: 'route',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: { 'line-color': '#2196F3', 'line-width': 8, 'line-opacity': 0.9 }
-      });
+      routeLineBgRef.current.setPath(pathCoords);
+      routeLineRef.current.setPath(pathCoords);
+      routeLineBgRef.current.setVisible(showPath);
+      routeLineRef.current.setVisible(showPath);
     }
 
-    if (map.getLayer('route-line')) {
-      map.setLayoutProperty('route-line-bg', 'visibility', showPath ? 'visible' : 'none');
-      map.setLayoutProperty('route-line', 'visibility', showPath ? 'visible' : 'none');
-    }
-
-    // Update markers
-    mapboxMarkers.current.forEach(m => m.remove());
+    // Update waypoint markers
+    mapboxMarkers.current.forEach((m) => m.remove());
     mapboxMarkers.current = [];
 
     mapMarkers.forEach((point) => {
       const index = point.originalIndex;
       const isLastPoint = index === sortedData.length - 1;
+      if (isLastPoint) return;
 
-      if (isLastPoint) {
-        // Handle live marker separately below
-        return;
-      }
+      const el = createNumberElement(index + 1, index === 0, false);
+      el.addEventListener("click", () => handleMarkerClick(index));
+      el.addEventListener("mouseenter", () => handleMarkerMouseOver(index));
+      el.addEventListener("mouseleave", () => handleMarkerMouseOut());
 
-      let el = createNumberElement(index + 1, index === 0, false);
-
-      el.addEventListener('click', () => handleMarkerClick(index));
-      el.addEventListener('mouseenter', () => handleMarkerMouseOver(index));
-      el.addEventListener('mouseleave', () => handleMarkerMouseOut());
-
-      const markerOptions = { element: el };
-
-      const marker = new mapboxgl.Marker(markerOptions)
-        .setLngLat([Number(point.Lon), Number(point.Lat)])
-        .addTo(map);
-
+      const marker = createGoogleHtmlMarker(gMaps, map, {
+        element: el,
+        lat: Number(point.Lat),
+        lng: Number(point.Lon),
+        anchor: "center",
+        zIndex: 10,
+      });
       mapboxMarkers.current.push(marker);
     });
 
@@ -1110,100 +978,58 @@ const TrackingMap = ({
     const lastPoint = mapMarkers[mapMarkers.length - 1];
     if (lastPoint && !isPlaying) {
       const endLngLat = [Number(lastPoint.Lon), Number(lastPoint.Lat)];
-      const dir = isJourneyComplete ? 180 : ((lastPoint.Dir || 0) + 180) % 360;
       const dir2D = isJourneyComplete ? 0 : Number(lastPoint.Dir || 0);
 
       if (!liveTruckMarkerRef.current) {
         liveTruckMarkerRef.current = { lngLat: endLngLat, isJourneyComplete };
-
-        try {
-          const src = map.getSource('container-source');
-          if (src) {
-            src.setData({
-              type: 'Feature',
-              properties: { rotation: [0, 0, dir] },
-              geometry: { type: 'Point', coordinates: endLngLat }
-            });
-          }
-        } catch (e) {}
-        // Sync flat 2D marker
         if (flatTruckMarkerRef.current) {
-          flatTruckMarkerRef.current.setLngLat(endLngLat).setRotation(dir2D);
+          flatTruckMarkerRef.current.setLngLat(endLngLat);
+          setOverlayTruckRotation(flatTruckMarkerRef.current, dir2D);
         }
       } else {
         const startLngLat = liveTruckMarkerRef.current.lngLat;
         liveTruckMarkerRef.current.isJourneyComplete = isJourneyComplete;
 
         if (startLngLat[0] !== endLngLat[0] || startLngLat[1] !== endLngLat[1]) {
-          // Animate for 2000ms
           if (liveTruckAnimationRef.current) liveTruckAnimationRef.current();
           liveTruckAnimationRef.current = animatePosition(
             (lngLat) => {
               liveTruckMarkerRef.current.lngLat = lngLat;
-              try {
-                const src = map.getSource('container-source');
-                if (src) {
-                  src.setData({
-                    type: 'Feature',
-                    properties: { rotation: [0, 0, dir] },
-                    geometry: { type: 'Point', coordinates: lngLat }
-                  });
-                }
-              } catch (e) {}
-              // Sync flat 2D marker during animation
               if (flatTruckMarkerRef.current) {
-                flatTruckMarkerRef.current.setLngLat(lngLat).setRotation(dir2D);
+                flatTruckMarkerRef.current.setLngLat(lngLat);
+                setOverlayTruckRotation(flatTruckMarkerRef.current, dir2D);
               }
             },
-            startLngLat, endLngLat, 2000
+            startLngLat,
+            endLngLat,
+            2000
           );
         } else {
           liveTruckMarkerRef.current.lngLat = endLngLat;
-          try {
-            const src = map.getSource('container-source');
-            if (src) {
-              src.setData({
-                type: 'Feature',
-                properties: { rotation: [0, 0, dir] },
-                geometry: { type: 'Point', coordinates: endLngLat }
-              });
-            }
-          } catch (e) {}
-          // Sync flat 2D marker
           if (flatTruckMarkerRef.current) {
-            flatTruckMarkerRef.current.setLngLat(endLngLat).setRotation(dir2D);
+            flatTruckMarkerRef.current.setLngLat(endLngLat);
+            setOverlayTruckRotation(flatTruckMarkerRef.current, dir2D);
           }
         }
       }
     }
 
     // Camera and Auto-Zoom Logic
-    if (coordinates.length > 0 && !isPlaying) {
+    if (pathCoords.length > 0 && !isPlaying) {
       if (isJourneyComplete) {
-        const bounds = new mapboxgl.LngLatBounds(coordinates[0], coordinates[0]);
-        for (const coord of coordinates) {
-          bounds.extend(coord);
-        }
-        map.fitBounds(bounds, { padding: 50 });
+        const bounds = new gMaps.LatLngBounds();
+        pathCoords.forEach((pt) => bounds.extend(pt));
+        map.fitBounds(bounds, 50);
       } else if (autoRefresh && isFollowingCenter.current) {
-        const lastCoord = coordinates[coordinates.length - 1];
-        const lastPoint = sortedData[sortedData.length - 1];
-        const cameraBearing = Number(lastPoint?.Dir || 0);
+        const lastCoord = pathCoords[pathCoords.length - 1];
         if (isDefaultCamera.current) {
-          map.easeTo({
+          map.moveCamera({
             center: lastCoord,
-            bearing: cameraBearing,
-            pitch: 65,
-            zoom: 17.5,
-            duration: 1000,
-            essential: true
+            zoom: 17,
+            tilt: is3DMode ? 45 : 0,
           });
         } else {
-          map.easeTo({
-            center: lastCoord,
-            duration: 1000,
-            essential: true
-          });
+          map.panTo(lastCoord);
         }
       }
     }
@@ -1213,7 +1039,7 @@ const TrackingMap = ({
   useEffect(() => {
     if (isPlaying) {
       playbackTimeoutRef.current = setTimeout(() => {
-        setPlaybackIndex(prev => {
+        setPlaybackIndex((prev) => {
           if (prev >= sortedData.length - 1) {
             setIsPlaying(false);
             return sortedData.length - 1;
@@ -1237,7 +1063,6 @@ const TrackingMap = ({
     if (sortedData[playbackIndex]) {
       const p = sortedData[playbackIndex];
       const endLngLat = [Number(p.Lon), Number(p.Lat)];
-      const dir = ((p.Dir || 0) + 180) % 360;
       const dir2D = Number(p.Dir || 0);
 
       if (isPlaying || playbackIndex > 0) {
@@ -1250,80 +1075,37 @@ const TrackingMap = ({
             playbackAnimationRef.current = animatePosition(
               (lngLat) => {
                 truckMarkerRef.current.lngLat = lngLat;
-                try {
-                  const src = map.getSource('container-source');
-                  if (src) {
-                    src.setData({
-                      type: 'Feature',
-                      properties: { rotation: [0, 0, dir] },
-                      geometry: { type: 'Point', coordinates: lngLat }
-                    });
-                  }
-                } catch (e) {}
-                // Sync flat 2D marker during playback animation
                 if (flatTruckMarkerRef.current) {
-                  flatTruckMarkerRef.current.setLngLat(lngLat).setRotation(dir2D);
+                  flatTruckMarkerRef.current.setLngLat(lngLat);
+                  setOverlayTruckRotation(flatTruckMarkerRef.current, dir2D);
                 }
               },
-              startLngLat, endLngLat, duration
+              startLngLat,
+              endLngLat,
+              duration
             );
           } else {
             truckMarkerRef.current.lngLat = endLngLat;
-            try {
-              const src = map.getSource('container-source');
-              if (src) {
-                src.setData({
-                  type: 'Feature',
-                  properties: { rotation: [0, 0, dir] },
-                  geometry: { type: 'Point', coordinates: endLngLat }
-                });
-              }
-            } catch (e) {}
-            // Sync flat 2D marker
             if (flatTruckMarkerRef.current) {
-              flatTruckMarkerRef.current.setLngLat(endLngLat).setRotation(dir2D);
+              flatTruckMarkerRef.current.setLngLat(endLngLat);
+              setOverlayTruckRotation(flatTruckMarkerRef.current, dir2D);
             }
           }
 
           if (isFollowingCenter.current) {
-            const cameraBearing = Number(p.Dir || 0);
-            if (isDefaultCamera.current) {
-              map.easeTo({
-                center: endLngLat,
-                bearing: cameraBearing,
-                pitch: 65,
-                zoom: 17.5,
-                duration: duration,
-                easing: (t) => t,
-                essential: true
-              });
-            } else {
-              map.easeTo({
-                center: endLngLat,
-                duration: duration,
-                easing: (t) => t,
-                essential: true
-              });
-            }
+            map.moveCamera({
+              center: { lat: endLngLat[1], lng: endLngLat[0] },
+              ...(isDefaultCamera.current ? { zoom: 17 } : {}),
+            });
           }
           setSelectedPoint(p);
           setShouldGeocode(false);
         } else {
           if (playbackAnimationRef.current) playbackAnimationRef.current();
           truckMarkerRef.current.lngLat = endLngLat;
-          try {
-            const src = map.getSource('container-source');
-            if (src) {
-              src.setData({
-                type: 'Feature',
-                properties: { rotation: [0, 0, dir] },
-                geometry: { type: 'Point', coordinates: endLngLat }
-              });
-            }
-          } catch (e) {}
-          // Sync flat 2D marker on seek
           if (flatTruckMarkerRef.current) {
-            flatTruckMarkerRef.current.setLngLat(endLngLat).setRotation(dir2D);
+            flatTruckMarkerRef.current.setLngLat(endLngLat);
+            setOverlayTruckRotation(flatTruckMarkerRef.current, dir2D);
           }
         }
       }
@@ -1343,7 +1125,6 @@ const TrackingMap = ({
     }
     setIsPlaying(!isPlaying);
     setAutoRefresh(false);
-    // Reset camera follow when starting playback
     isFollowingCenter.current = true;
     isDefaultCamera.current = true;
   };
@@ -1367,7 +1148,9 @@ const TrackingMap = ({
         truckMarkerRef.current.lngLat = [Number(p.Lon), Number(p.Lat)];
       }
       if (mapboxMap.current) {
-        mapboxMap.current.panTo([Number(p.Lon), Number(p.Lat)], { duration: 0 });
+        mapboxMap.current.moveCamera({
+          center: { lat: Number(p.Lat), lng: Number(p.Lon) },
+        });
       }
       setSelectedPoint(p);
       setShouldGeocode(false);
@@ -1438,22 +1221,10 @@ const TrackingMap = ({
   };
 
   const handleStyleChange = (e) => {
-    setMapStyle(e.target.value);
+    const nextStyle = e.target.value;
+    setMapStyle(nextStyle);
     if (mapboxMap.current) {
-      if (flatTruckMarkerRef.current) {
-        flatTruckMarkerRef.current.remove();
-        flatTruckMarkerRef.current = null;
-      }
-      mapboxMarkers.current.forEach((m) => m.remove());
-      mapboxMarkers.current = [];
-      if (liveTruckAnimationRef.current) liveTruckAnimationRef.current();
-      if (playbackAnimationRef.current) playbackAnimationRef.current();
-      liveTruckMarkerRef.current = null;
-      truckMarkerRef.current = null;
-
-      mapboxMap.current.remove();
-      mapboxMap.current = null;
-      setMapLoaded(false);
+      mapboxMap.current.setOptions(getGoogleMapOptionsForStyle(nextStyle));
     }
   };
 
@@ -1709,9 +1480,9 @@ const TrackingMap = ({
                 label="Map Style"
                 onChange={handleStyleChange}
               >
-                <MenuItem value="mapbox://styles/novusha/cmrw2xtge00hf01qxhv06gnnh">Day</MenuItem>
-                <MenuItem value="mapbox://styles/novusha/cmrufice400dv01qz7jnq9hhu">Dusk</MenuItem>
-                <MenuItem value="mapbox://styles/novusha/cmrufhj1h00d201sccaynbzzq">Satellite</MenuItem>
+                <MenuItem value="day">Day</MenuItem>
+                <MenuItem value="dusk">Dusk</MenuItem>
+                <MenuItem value="satellite">Satellite</MenuItem>
               </Select>
             </FormControl>
 

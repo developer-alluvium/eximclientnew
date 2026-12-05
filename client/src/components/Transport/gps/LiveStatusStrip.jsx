@@ -112,13 +112,15 @@ export function ReplayControlsDock({
             },
           }}
           sx={{
-            minWidth: { xs: 70, sm: 64 },
+            width: { xs: 72, sm: 68 },
+            minWidth: { xs: 72, sm: 68 },
             minHeight: { xs: 44, sm: 32 },
             height: { xs: 44, sm: 32 },
             color: "#f1f5f9",
             bgcolor: "rgba(255,255,255,0.12)",
             fontSize: "0.75rem",
             fontWeight: 700,
+            fontVariantNumeric: "tabular-nums",
             borderRadius: 1.5,
             "& .MuiSelect-select": {
               py: 0,
@@ -167,13 +169,15 @@ export function ReplayControlsDock({
 
       {!compactPeek && (
         <div className="playback-times-row">
-          <span>{formatCompactTime(points[0]?.time)} IST</span>
-          <span style={{ color: "#bfdbfe" }}>
+          <span className="playback-time-edge">{formatCompactTime(points[0]?.time)} IST</span>
+          <span className="playback-time-mid" style={{ color: "#bfdbfe" }}>
             {isPlaying
               ? `Playing · ${formatShortDateTimeIST(activePoint?.time)} (${progressPct}%)`
               : `${progressPct}%`}
           </span>
-          <span>{formatCompactTime(points[points.length - 1]?.time)} IST</span>
+          <span className="playback-time-edge" style={{ textAlign: "right" }}>
+            {formatCompactTime(points[points.length - 1]?.time)} IST
+          </span>
         </div>
       )}
     </div>
@@ -367,6 +371,11 @@ export default function LiveStatusStrip({
       <Typography variant="body2" fontWeight={800} color="#0f172a" fontSize="0.88rem">
         {GPS_STRINGS.headlines.delivered(deliveredDate)}
       </Typography>
+      {tripWindow?.endSource?.toLowerCase().includes("last gps point") && (
+        <Typography variant="caption" fontWeight={600} color="#64748b" fontSize="0.72rem">
+          Offload time not recorded — shown up to last GPS point
+        </Typography>
+      )}
     </div>
   );
 }

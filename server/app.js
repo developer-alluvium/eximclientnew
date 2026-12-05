@@ -1,6 +1,7 @@
 import "./fix-dns.js";
 import dns from "dns";
 import express from "express";
+import compression from "compression";
 import dotenv from "dotenv";
 import cors from "cors";
 import cookieParser from "cookie-parser";
@@ -96,6 +97,22 @@ app.use((req, res, next) => {
 app.use(
   helmet({
     contentSecurityPolicy: false,
+  })
+);
+
+// Enable HTTP gzip compression while excluding SSE streams
+app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      if (
+        req.path.endsWith("/gps/stream") ||
+        req.headers.accept?.includes("text/event-stream")
+      ) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
   })
 );
 

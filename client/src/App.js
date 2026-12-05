@@ -1,5 +1,5 @@
-import React, { useEffect } from "react";
-import { ConfigProvider } from "antd";
+import React, { Suspense, lazy, useEffect } from "react";
+import { ConfigProvider, Spin } from "antd";
 import { antdTheme } from "./theme/antdTheme";
 import { getJsonCookie, getCookie } from "./utils/cookies";
 import {
@@ -39,8 +39,6 @@ import CImportDSR from "./components/CImportDSR.jsx";
 import CExportDSR from "./components/CExportDSR.jsx";
 import CDgftModule from "./components/CDgftModule.jsx";
 import AnalyticsOverview from "./components/AnalyticsOverview.jsx";
-import Dashboard from "./pages/Elock/components/Dashboard.jsx"; // Elock Dashboard
-import ElockGPSOperationPage from "./pages/Elock/pages/ElockGPSOperationPage.jsx"; // Elock Operation Page
 import TransportModule from "./components/Transport/TransportModule.jsx";
 import CFreightForwarding from "./components/FreightForwarding/CFreightForwarding.jsx";
 import OpenPointsHome from "./components/open-points/OpenPointsHome";
@@ -51,6 +49,25 @@ import WalletBillingPage from "./pages/WalletBillingPage";
 import AdminWalletControlPage from "./pages/AdminWalletControlPage";
 import AdminWalletManagement from "./pages/AdminWalletManagement";
 import { useActivityTracker } from "./hooks/useActivityTracker";
+
+const Dashboard = lazy(() => import("./pages/Elock/components/Dashboard.jsx")); // Elock Dashboard
+const ElockGPSOperationPage = lazy(() => import("./pages/Elock/pages/ElockGPSOperationPage.jsx")); // Elock Operation Page
+
+const ElockRouteFallback = () => (
+  <div
+    style={{
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      minHeight: "60vh",
+      width: "100%",
+    }}
+    role="status"
+    aria-label="Loading E-Lock map"
+  >
+    <Spin size="large" />
+  </div>
+);
 
 // Layout wrapper component to conditionally show header
 const LayoutWrapper = ({ children }) => {
@@ -173,12 +190,14 @@ function App() {
                         </ProtectedRoute>
                       }
                     />
-                    {/* Elock Routes */}
+                    {/* Elock Routes (code-split with React.lazy + Suspense so mapbox-gl is not in main.js) */}
                     <Route
                       path="/elock"
                       element={
                         <ProtectedRoute requiredAuth="user">
-                          <Dashboard />
+                          <Suspense fallback={<ElockRouteFallback />}>
+                            <Dashboard />
+                          </Suspense>
                         </ProtectedRoute>
                       }
                     />
@@ -186,7 +205,9 @@ function App() {
                       path="/elock/:elockNo"
                       element={
                         <ProtectedRoute requiredAuth="user">
-                          <ElockGPSOperationPage />
+                          <Suspense fallback={<ElockRouteFallback />}>
+                            <ElockGPSOperationPage />
+                          </Suspense>
                         </ProtectedRoute>
                       }
                     />

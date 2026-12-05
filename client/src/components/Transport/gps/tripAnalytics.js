@@ -153,9 +153,44 @@ export const extractTripEvents = (rawPoints = []) => {
   return events.reverse();
 };
 
+const mapSummaryEvents = (apiSummary) => {
+  const rawHalts = Array.isArray(apiSummary?.halts)
+    ? apiSummary.halts
+    : Array.isArray(apiSummary?.stops)
+      ? apiSummary.stops
+      : null;
+  if (!rawHalts) return null;
+
+  return rawHalts
+    .map((h, i) => {
+      const lat = Number(h.lat ?? h.latitude);
+      const lng = Number(h.lng ?? h.longitude);
+      const time = h.startTime || h.start || h.time;
+      const endTime = h.endTime || h.end || time;
+      const durationMin = Math.round(
+        h.durationMinutes ?? h.durationMin ?? ((new Date(endTime) - new Date(time)) / 60000 || 0)
+      );
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || durationMin < STOP_MIN_DURATION_MINUTES) {
+        return null;
+      }
+      return {
+        id: h.id || `api-stop-${time || i}-${i}`,
+        type: "stop",
+        durationMin,
+        title: `Stopped (${formatDurationMinutes(durationMin)})`,
+        time,
+        endTime,
+        lat,
+        lng,
+      };
+    })
+    .filter(Boolean)
+    .reverse();
+};
+
 /**
  * Completed-mode trip snapshot sourced directly from Fleet Vision /history summary
- * (avoids recomputing distance, Drive, Idle, Stop, Max/Avg speed from simplified routes).
+ * (avoids recomputing distance, Drive, Idle, Stop, Max/Avg speed, and halts when provided).
  */
 export const buildCompletedSnapshot = (rawPoints = [], apiSummary = null) => {
   const count = Array.isArray(rawPoints) ? rawPoints.length : 0;
@@ -192,7 +227,8 @@ export const buildCompletedSnapshot = (rawPoints = [], apiSummary = null) => {
     Number(apiSummary?.avgSpeedKmh ?? apiSummary?.avgSpeed ?? 0).toFixed(1)
   );
 
-  const events = extractTripEvents(rawPoints);
+  const summaryStops = mapSummaryEvents(apiSummary);
+  const events = summaryStops ?? extractTripEvents(rawPoints);
   const { longHalts, shortStops, overspeedCount } = partitionEvents(events);
   const firstMovingPoint =
     rawPoints.find((pt) => Number(pt?.speed ?? 0) > STOP_SPEED_THRESHOLD_KMH) || null;

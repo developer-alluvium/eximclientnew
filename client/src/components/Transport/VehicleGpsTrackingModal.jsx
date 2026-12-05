@@ -1,7 +1,4 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, useContext } from "react";
-// eslint-disable-next-line import/no-webpack-loader-syntax
-import mapboxgl from "!mapbox-gl";
-import "mapbox-gl/dist/mapbox-gl.css";
 import {
   Dialog,
   Box,
@@ -35,28 +32,55 @@ import {
 } from "@mui/icons-material";
 import "../../styles/vehicleGpsModal.scss";
 import { UserContext } from "../../context/UserContext";
+import {
+  loadGoogleMapsApi,
+  subscribeGoogleMapsAuthError,
+  createGoogleHtmlMarker,
+  getGoogleMapOptionsForStyle,
+  offsetCenterForPadding,
+  projectLngLatMercator,
+  unprojectMercatorPx,
+} from "../../utils/googleMapsLoader";
 
 import {
   STREET_STYLE,
   DUSK_STYLE,
   SATELLITE_STYLE,
-  STANDARD_FALLBACK_STYLE,
   STALE_NO_SIGNAL_MS,
   STALE_OFFLINE_MS,
+  STOP_SPEED_THRESHOLD_KMH,
   ETA_STOP_HIDE_MINUTES,
-  TRUCK_MARKER_SVG,
-  ROUTE_ARROW_IMAGE_ID,
   getStoredMapStyle,
   saveMapStyle,
-  registerRouteArrowImage,
-  buildSpeedColoredFeatures,
-  computeBearingDeg,
+  getSpeedColor,
+  binarySearchTimeIndex,
+  computeLodProgressRatio,
+  getLodTierForZoom,
+  haversineKm,
+  shortestAngleDiffDeg,
+  getTruckZoomScale,
+  createInitialHeadingState,
+  evaluateStabilizedHeading,
   formatDurationMinutes,
   formatEtaLabelIST,
+  formatRelativePing,
   formatShortDateTimeIST,
   maskImei,
   parseFlexibleDateTime,
+  getCleanPlayZoom,
+  stepPlaybackCamera,
 } from "./gps/gpsMath";
+import {
+  TRUCK_STATES,
+  TRUCK_TOP_DOWN_SVG,
+  getTruckCssVars,
+} from "./gps/truckMarkerIcon";
+import GpsDebugOverlay, {
+  isGpsDebugEnabled,
+  createDebugCounters,
+  DEFAULT_DEBUG_TOGGLES,
+  attachMapDebugInstrument,
+} from "./gps/GpsDebugOverlay";
 import { GPS_STRINGS } from "./gps/gpsStrings";
 import { buildCompletedSnapshot } from "./gps/tripAnalytics";
 import { useGpsStream } from "./gps/useGpsStream";
@@ -66,8 +90,6 @@ import MapControlStack from "./gps/MapControlStack";
 import TripEventsList from "./gps/TripEventsList";
 import TripTimeline from "./gps/TripTimeline";
 import LiveStatusStrip, { ReplayControlsDock } from "./gps/LiveStatusStrip";
-
-mapboxgl.accessToken = process.env.REACT_APP_MAPBOX_ACCESS_TOKEN;
 
 const SNAP_ORDER = ["peek", "half", "full"];
 const PHONE_PEEK_HEIGHT_PX = 166;
@@ -87,6 +109,62 @@ const expandOneStep = (snap) => {
 
 const cycleSnapStep = (snap) =>
   SNAP_ORDER[(SNAP_ORDER.indexOf(snap) + 1) % SNAP_ORDER.length];
+
+const buildUpdatedTimeText = (pt, nowMs = Date.now()) => {
+  if (!pt?.time) return GPS_STRINGS.updatedJustNow;
+  const rel = formatRelativePing(pt.time, nowMs);
+  return rel === "just now" ? GPS_STRINGS.updatedJustNow : GPS_STRINGS.updatedAgo(rel);
+};
+
+const resolveTruckVisualState = (pt, isCompleted, atCompletedEnd, nowMs = Date.now()) => {
+  if (isCompleted && atCompletedEnd) return TRUCK_STATES.DELIVERED;
+  if (!isCompleted && pt?.time) {
+    const ts = new Date(pt.time).getTime();
+    if (!isNaN(ts) && Math.max(0, nowMs - ts) > STALE_NO_SIGNAL_MS) {
+      return TRUCK_STATES.NO_SIGNAL;
+    }
+  }
+  const spd = pt?.speed != null && pt.speed !== "" ? Number(pt.speed) : null;
+  if (spd != null && Number.isFinite(spd) && spd <= STOP_SPEED_THRESHOLD_KMH) {
+    return TRUCK_STATES.STOPPED;
+  }
+  return TRUCK_STATES.MOVING;
+};
+
+const applyTruckMarkerAppearance = (
+  el,
+  { visualState, vehicleText, updatedText, lastSeenShort, hasValidHeading }
+) => {
+  if (!el) return;
+  const appearanceKey = `${visualState}|${hasValidHeading ? 1 : 0}|${updatedText}|${lastSeenShort}|${vehicleText || ""}`;
+  if (el.dataset.appearanceKey === appearanceKey) return;
+  el.dataset.appearanceKey = appearanceKey;
+
+  el.dataset.state = visualState;
+  el.dataset.noHeading = hasValidHeading ? "false" : "true";
+
+  const cssVars = getTruckCssVars(visualState);
+  Object.entries(cssVars).forEach(([k, v]) => {
+    el.style.setProperty(k, v);
+  });
+
+  const lastSeenEl = el._lastSeenEl || (el._lastSeenEl = el.querySelector(".truck-last-seen-label"));
+  if (lastSeenEl) {
+    const showLastSeen = visualState === TRUCK_STATES.NO_SIGNAL && Boolean(lastSeenShort);
+    lastSeenEl.textContent = showLastSeen ? lastSeenShort : "";
+    lastSeenEl.classList.toggle("has-text", showLastSeen);
+  }
+
+  const vehEl = el._vehEl || (el._vehEl = el.querySelector(".truck-tooltip-veh"));
+  if (vehEl) vehEl.textContent = vehicleText || "Vehicle";
+  const timeEl = el._timeEl || (el._timeEl = el.querySelector(".truck-tooltip-time"));
+  if (timeEl) timeEl.textContent = updatedText || "";
+
+  el.setAttribute(
+    "aria-label",
+    `${vehicleText || "Vehicle"} · ${updatedText || "GPS location"}. Tap to view status.`
+  );
+};
 
 function usePrefersReducedMotion() {
   const [reduced, setReduced] = useState(() =>
@@ -140,20 +218,17 @@ export default function VehicleGpsTrackingModal({
 
   const isCompleted = Boolean(row?.lr_completed);
   const vehicleNo = row?.vehicle_no ? String(row.vehicle_no).trim() : "";
+  const hasRealVehicleNo = Boolean(
+    vehicleNo && !["na", "n/a", "null", "undefined"].includes(vehicleNo.toLowerCase())
+  );
   const originLabel = row?.goods_pickup ? String(row.goods_pickup).trim() : "Trip Start";
   const destLabel = row?.goods_delivery ? String(row.goods_delivery).trim() : "Destination";
 
-  // Null GPS_IMEI must never show another vehicle's data; demo fallback allowed only in development with visible DEMO DATA banner
-  const DUMMY_GPS_IMEI = "862272087994820";
-  const hasRealImei = Boolean(row?.GPS_IMEI && String(row.GPS_IMEI).trim());
-  const isDevMode = process.env.NODE_ENV === "development";
-  const isUsingDemoImei = !hasRealImei && isDevMode;
-  const rowGpsImei = hasRealImei
-    ? String(row.GPS_IMEI).trim()
-    : isUsingDemoImei
-      ? DUMMY_GPS_IMEI
+  const rowGpsImei =
+    row?.GPS_IMEI && String(row.GPS_IMEI).trim()
+      ? String(row.GPS_IMEI).trim()
       : "";
-  const gpsNotLinked = !rowGpsImei;
+  const gpsNotLinked = !rowGpsImei && !hasRealVehicleNo;
 
   const containerNo = row?.container_number || "N/A";
   const lrNo = row?.lr_no || row?.tr_no || "N/A";
@@ -174,7 +249,6 @@ export default function VehicleGpsTrackingModal({
   const [mapStyle, setMapStyle] = useState(() => getStoredMapStyle());
   const [mapReady, setMapReady] = useState(false);
   const [mapError, setMapError] = useState("");
-  const [usingStandardFallback, setUsingStandardFallback] = useState(false);
   const [followVehicle, setFollowVehicle] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [eventsExpanded, setEventsExpanded] = useState(true);
@@ -198,13 +272,16 @@ export default function VehicleGpsTrackingModal({
   const pushedHistoryRef = useRef(false);
   const originMarkerRef = useRef(null);
   const destMarkerRef = useRef(null);
-  const truckMarkerRef = useRef(null);
   const hasFittedInitialBoundsRef = useRef(false);
   const pointsRef = useRef([]);
   const displayPointsRef = useRef([]);
+  const displayLodsRef = useRef({ coarse: [], medium: [], fine: [], meta: {} });
+  const activeLodTierRef = useRef("medium");
+  const activeLodMetaRef = useRef(null);
+  const syncedRoutePointsRef = useRef(null);
+  const lastTrimProgressRef = useRef(-1);
+  const replayLookupRef = useRef(null);
   const followVehicleRef = useRef(true);
-  const tileLoadedRef = useRef(false);
-  const fallbackTimerRef = useRef(null);
   const copyTimerRef = useRef(null);
   const isInitialStyleMountRef = useRef(true);
   const currentStyleRef = useRef(mapStyle);
@@ -232,8 +309,58 @@ export default function VehicleGpsTrackingModal({
     targetLng: null,
     targetLat: null,
     targetBearing: 0,
+    hasValidHeading: false,
     rafId: null,
   });
+  const headingStateRef = useRef(createInitialHeadingState());
+  const cameraFollowRef = useRef({ lng: null, lat: null });
+  const appliedPaddingKeyRef = useRef("");
+  const lastZoomScaleRef = useRef("");
+  const lastOriginPinKeyRef = useRef("");
+  const lastDestPinKeyRef = useRef("");
+  const tooltipTimerRef = useRef(null);
+  const isPhonePortraitRef = useRef(isPhonePortrait);
+  const vehicleNoRef = useRef(vehicleNo);
+  const googleMapsApiRef = useRef(null);
+  const infoWindowRef = useRef(null);
+  const routeOverlaysRef = useRef({
+    fullShadow: null,
+    fullCasing: null,
+    fullCore: null,
+    traveledShadow: null,
+    traveledCasing: null,
+    traveledCore: null,
+    traveledMvc: null,
+    liveSegments: [],
+    fullLatLngs: [],
+    fullCumRatios: [],
+    committedCount: 0,
+  });
+  const truckMarkerOverlayRef = useRef(null);
+  const truckOverlayElRef = useRef(null);
+  const lastTruckVisualStateRef = useRef(TRUCK_STATES.MOVING);
+  const isPlayingRef = useRef(false);
+  const isProgrammaticMoveRef = useRef(false);
+  const isInitialPlayTransitionRef = useRef(false);
+  const playTransitionCleanupRef = useRef(null);
+  const programmaticCleanupRef = useRef(null);
+  const lastStageSizeRef = useRef({ w: 0, h: 0 });
+  const resizeRafRef = useRef(null);
+  const debugEnabled = useMemo(() => isGpsDebugEnabled(), []);
+  const [debugToggles, setDebugToggles] = useState(DEFAULT_DEBUG_TOGGLES);
+  const debugTogglesRef = useRef(DEFAULT_DEBUG_TOGGLES);
+  debugTogglesRef.current = debugToggles;
+  const debugCountersRef = useRef(createDebugCounters());
+  if (debugEnabled) {
+    debugCountersRef.current.modalReRenders += 1;
+  }
+  const [debugSnapshot, setDebugSnapshot] = useState(() => ({
+    ...createDebugCounters(),
+    rectStr: "0x0",
+    sizeDeltaPx: 0,
+  }));
+  isPhonePortraitRef.current = isPhonePortrait;
+  vehicleNoRef.current = vehicleNo;
 
   useEffect(() => {
     followVehicleRef.current = followVehicle;
@@ -312,18 +439,34 @@ export default function VehicleGpsTrackingModal({
     sheetSnapRef.current = nextSnap;
     setSheetSnap(nextSnap);
   }, []);
+  const commitSheetSnapRef = useRef(commitSheetSnap);
+  commitSheetSnapRef.current = commitSheetSnap;
 
-  // Android Hardware Back Button (`popstate`) + X cleanup
+  const onCloseRef = useRef(onClose);
+  const isOpenRef = useRef(open);
+  const ignoreNextPopRef = useRef(0);
+  onCloseRef.current = onClose;
+  isOpenRef.current = open;
+
+  // Android Hardware Back Button (`popstate`) + X cleanup (StrictMode-safe: never self-closes on mount cleanup)
   useEffect(() => {
     if (!open || !isPhonePortrait || typeof window === "undefined") return undefined;
 
-    if (!pushedHistoryRef.current) {
-      window.history.pushState({ gpsModalSheetGuard: true }, "");
-      pushedHistoryRef.current = true;
-    }
+    let active = true;
+    const pushTimer = setTimeout(() => {
+      if (!active || !isOpenRef.current) return;
+      if (!pushedHistoryRef.current && !window.history.state?.gpsModalSheetGuard) {
+        window.history.pushState({ gpsModalSheetGuard: true }, "");
+        pushedHistoryRef.current = true;
+      }
+    }, 0);
 
     const handlePopState = () => {
-      if (!open) return;
+      if (ignoreNextPopRef.current > 0) {
+        ignoreNextPopRef.current -= 1;
+        return;
+      }
+      if (!isOpenRef.current || !pushedHistoryRef.current) return;
       if (sheetSnapRef.current !== "peek") {
         const nextSnap = collapseOneStep(sheetSnapRef.current);
         commitSheetSnap(nextSnap);
@@ -331,21 +474,27 @@ export default function VehicleGpsTrackingModal({
         pushedHistoryRef.current = true;
       } else {
         pushedHistoryRef.current = false;
-        onClose?.();
+        onCloseRef.current?.();
       }
     };
 
     window.addEventListener("popstate", handlePopState);
     return () => {
+      active = false;
+      clearTimeout(pushTimer);
       window.removeEventListener("popstate", handlePopState);
       if (pushedHistoryRef.current) {
         pushedHistoryRef.current = false;
         if (window.history.state?.gpsModalSheetGuard) {
+          ignoreNextPopRef.current += 1;
           window.history.back();
+          setTimeout(() => {
+            if (ignoreNextPopRef.current > 0) ignoreNextPopRef.current -= 1;
+          }, 250);
         }
       }
     };
-  }, [open, isPhonePortrait, commitSheetSnap, onClose]);
+  }, [open, isPhonePortrait, commitSheetSnap]);
 
   const handleCopyId = useCallback((key, value) => {
     if (!value || value === "N/A") return;
@@ -369,6 +518,32 @@ export default function VehicleGpsTrackingModal({
     if (truckAnimStateRef.current.rafId) {
       cancelAnimationFrame(truckAnimStateRef.current.rafId);
     }
+    if (tooltipTimerRef.current) {
+      clearTimeout(tooltipTimerRef.current);
+      tooltipTimerRef.current = null;
+    }
+    playTransitionCleanupRef.current?.();
+    playTransitionCleanupRef.current = null;
+    programmaticCleanupRef.current?.();
+    programmaticCleanupRef.current = null;
+    isProgrammaticMoveRef.current = false;
+    isInitialPlayTransitionRef.current = false;
+    headingStateRef.current = createInitialHeadingState();
+    cameraFollowRef.current = { lng: null, lat: null };
+    appliedPaddingKeyRef.current = "";
+    lastZoomScaleRef.current = "";
+    lastOriginPinKeyRef.current = "";
+    lastDestPinKeyRef.current = "";
+    activeLodTierRef.current = "medium";
+    activeLodMetaRef.current = null;
+    syncedRoutePointsRef.current = null;
+    lastTrimProgressRef.current = -1;
+    routeOverlaysRef.current.fullLatLngs = [];
+    routeOverlaysRef.current.fullCumRatios = [];
+    routeOverlaysRef.current.committedCount = 0;
+    if (routeOverlaysRef.current.traveledMvc) {
+      routeOverlaysRef.current.traveledMvc.clear();
+    }
     truckAnimStateRef.current = {
       lng: null,
       lat: null,
@@ -376,6 +551,7 @@ export default function VehicleGpsTrackingModal({
       targetLng: null,
       targetLat: null,
       targetBearing: 0,
+      hasValidHeading: false,
       rafId: null,
     };
   }, []);
@@ -412,42 +588,102 @@ export default function VehicleGpsTrackingModal({
     currentSheetVisibleHeight,
   ]);
 
+  const applyMapPaddingIfNeeded = useCallback((map, padding) => {
+    if (!map || !padding || !debugTogglesRef.current.allowSetPadding) return;
+    appliedPaddingKeyRef.current = `${padding.top}|${padding.right}|${padding.bottom}|${padding.left}`;
+  }, []);
+
+  const markProgrammaticMove = useCallback((map, fallbackMs = 750) => {
+    programmaticCleanupRef.current?.();
+    isProgrammaticMoveRef.current = true;
+    const gMaps = googleMapsApiRef.current;
+    if (!map || !gMaps) {
+      isProgrammaticMoveRef.current = false;
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    let listener = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      listener?.remove?.();
+      isProgrammaticMoveRef.current = false;
+      programmaticCleanupRef.current = null;
+    };
+    listener = gMaps.event.addListenerOnce(map, "idle", done);
+    timer = setTimeout(done, fallbackMs);
+    programmaticCleanupRef.current = done;
+  }, []);
+
   const handleFitBounds = useCallback(
     (duration = 650) => {
       const map = mapRef.current;
+      const gMaps = googleMapsApiRef.current;
       const pts =
         displayPointsRef.current.length > 0 ? displayPointsRef.current : pointsRef.current;
-      if (!map || pts.length === 0) return;
+      if (!map || !gMaps || pts.length === 0) return;
 
-      map.setPadding(visibleMapPadding);
+      applyMapPaddingIfNeeded(map, visibleMapPadding);
       const animMs = prefersReducedMotion ? 0 : duration;
 
       if (pts.length === 1) {
-        map.flyTo({
-          center: [pts[0].lng, pts[0].lat],
-          zoom: 14,
-          padding: visibleMapPadding,
-          duration: animMs,
-        });
+        if (animMs > 0) markProgrammaticMove(map, animMs + 180);
+        else isProgrammaticMoveRef.current = true;
+        const centered = offsetCenterForPadding(pts[0].lat, pts[0].lng, 14, visibleMapPadding);
+        map.moveCamera({ center: centered, zoom: 14 });
+        if (animMs <= 0) isProgrammaticMoveRef.current = false;
         return;
       }
 
-      const bounds = new mapboxgl.LngLatBounds();
-      pts.forEach((p) => bounds.extend([p.lng, p.lat]));
-      map.fitBounds(bounds, {
-        padding: visibleMapPadding,
-        maxZoom: 15,
-        duration: animMs,
+      const bounds = new gMaps.LatLngBounds();
+      pts.forEach((p) => bounds.extend({ lat: p.lat, lng: p.lng }));
+      markProgrammaticMove(map, Math.max(350, animMs + 200));
+      map.fitBounds(bounds, visibleMapPadding);
+      gMaps.event.addListenerOnce(map, "idle", () => {
+        if (map.getZoom() > 15) {
+          map.setZoom(15);
+        }
       });
     },
-    [visibleMapPadding, prefersReducedMotion]
+    [visibleMapPadding, prefersReducedMotion, applyMapPaddingIfNeeded, markProgrammaticMove]
   );
 
-  // Smooth RAF interpolation for truck glide & rotation
+  // Position Google Maps OverlayView + heading + zoom scale in synchronous RAF/draw frame
+  const syncTruckOverlayProjection = useCallback((map, worldHeading = null) => {
+    const state = truckAnimStateRef.current;
+    const el = truckOverlayElRef.current;
+    const overlay = truckMarkerOverlayRef.current;
+    if (!el || !map || state.lng == null || state.lat == null) return;
+    if (el.style.display !== "flex") el.style.display = "flex";
+
+    overlay?.setLngLat?.([state.lng, state.lat]);
+
+    const heading = worldHeading ?? state.bearing ?? 0;
+    const rotatorEl = el._rotatorEl || (el._rotatorEl = el.querySelector(".truck-rotator"));
+    if (rotatorEl) {
+      rotatorEl.style.transform = `rotate(${heading}deg)`;
+    }
+    const nextScale = String(getTruckZoomScale(map.getZoom?.() ?? 12));
+    if (lastZoomScaleRef.current !== nextScale) {
+      lastZoomScaleRef.current = nextScale;
+      el.style.setProperty("--truck-zoom-scale", nextScale);
+    }
+  }, []);
+
+  // Smooth RAF interpolation for truck glide & shortest-angle heading ease
   const animateTruckTo = useCallback(
-    (targetLng, targetLat, targetBearing, durationMs = 550) => {
-      const marker = truckMarkerRef.current;
-      if (!marker) return;
+    (
+      targetLng,
+      targetLat,
+      targetBearing,
+      durationMs = 500,
+      replayMeta = null,
+      hasValidHeading = true
+    ) => {
+      const map = mapRef.current;
+      if (!map || !truckOverlayElRef.current) return;
 
       const state = truckAnimStateRef.current;
       if (state.rafId) {
@@ -458,8 +694,8 @@ export default function VehicleGpsTrackingModal({
       state.targetLng = targetLng;
       state.targetLat = targetLat;
       state.targetBearing = targetBearing;
+      state.hasValidHeading = hasValidHeading;
 
-      const rotatorEl = marker.getElement()?.querySelector(".truck-rotator");
       const effectiveDuration =
         prefersReducedMotion || (typeof document !== "undefined" && document.hidden)
           ? 0
@@ -468,16 +704,21 @@ export default function VehicleGpsTrackingModal({
       if (state.lng == null || state.lat == null || effectiveDuration <= 0) {
         state.lng = targetLng;
         state.lat = targetLat;
-        state.bearing = targetBearing;
-        marker.setLngLat([targetLng, targetLat]);
-        if (rotatorEl) rotatorEl.style.transform = `rotate(${targetBearing}deg)`;
+        if (replayMeta?.dtSec > 0 && !prefersReducedMotion && state.bearing != null) {
+          const diff = shortestAngleDiffDeg(state.bearing, targetBearing);
+          const alpha = 1 - Math.exp(-Math.max(0.008, replayMeta.dtSec) * 9.5);
+          state.bearing = state.bearing + diff * alpha;
+        } else {
+          state.bearing = targetBearing;
+        }
+        syncTruckOverlayProjection(map, state.bearing);
         return;
       }
 
       const startLng = state.lng;
       const startLat = state.lat;
       const startBearing = state.bearing ?? targetBearing;
-      const deltaBearing = ((targetBearing - startBearing + 540) % 360) - 180;
+      const deltaBearing = shortestAngleDiffDeg(startBearing, targetBearing);
       const startTime = performance.now();
 
       const step = (now) => {
@@ -496,8 +737,7 @@ export default function VehicleGpsTrackingModal({
         state.lat = curLat;
         state.bearing = curBearing;
 
-        marker.setLngLat([curLng, curLat]);
-        if (rotatorEl) rotatorEl.style.transform = `rotate(${curBearing}deg)`;
+        syncTruckOverlayProjection(mapRef.current, curBearing);
 
         if (t < 1) {
           state.rafId = requestAnimationFrame(step);
@@ -508,153 +748,387 @@ export default function VehicleGpsTrackingModal({
 
       state.rafId = requestAnimationFrame(step);
     },
-    [prefersReducedMotion]
+    [prefersReducedMotion, syncTruckOverlayProjection]
   );
 
-  // Sync GeoJSON route sources (high-contrast casing across Day, Dusk & Satellite)
-  const syncRouteLayers = useCallback(
-    (map, rawPoints = [], simplifiedPoints = [], traveledIndex = 0, force = false) => {
-      if (!map || (!force && !map.isStyleLoaded())) return;
+  // O(1) incremental Google Maps MVCArray update for Completed replay (shared across shadow/casing/core)
+  const syncCompletedRouteProgress = useCallback(
+    (map, progressRatio, customTip = null) => {
+      const gMaps = googleMapsApiRef.current;
+      const ro = routeOverlaysRef.current;
+      if (!isCompleted || !map || !gMaps || !ro.traveledMvc || ro.fullLatLngs.length === 0) {
+        return;
+      }
+      const safe = Math.min(1, Math.max(0, Number(progressRatio) || 0));
+      if (
+        Math.abs(safe - lastTrimProgressRef.current) < 1e-4 &&
+        safe !== 0 &&
+        safe !== 1 &&
+        !customTip
+      ) {
+        return;
+      }
+      lastTrimProgressRef.current = safe;
 
-      const baseDisplay =
-        simplifiedPoints.length > 0
-          ? simplifiedPoints
-          : rawPoints.map((p, i) => ({ ...p, rawIndex: i }));
+      const mvc = ro.traveledMvc;
+      const full = ro.fullLatLngs;
 
-      const fullCoords = baseDisplay.map((p) => [p.lng, p.lat]);
-      const fullGeoJson = {
-        type: "Feature",
-        geometry: { type: "LineString", coordinates: fullCoords },
-      };
-
-      let traveledPts = [];
-      if (rawPoints.length > 0) {
-        const clampedIdx = Math.min(Math.max(0, traveledIndex), rawPoints.length - 1);
-        traveledPts = baseDisplay.filter((p) => (p.rawIndex ?? 0) <= clampedIdx);
-        const tipPt = rawPoints[clampedIdx];
-        const lastDisplay = traveledPts[traveledPts.length - 1];
-        if (
-          tipPt &&
-          (!lastDisplay || lastDisplay.lng !== tipPt.lng || lastDisplay.lat !== tipPt.lat)
-        ) {
-          traveledPts = [...traveledPts, tipPt];
+      if (safe <= 0) {
+        mvc.clear();
+        mvc.push(full[0]);
+        ro.committedCount = 1;
+        return;
+      }
+      if (safe >= 1) {
+        if (mvc.getLength() !== full.length) {
+          mvc.clear();
+          for (let i = 0; i < full.length; i++) mvc.push(full[i]);
         }
+        ro.committedCount = full.length;
+        return;
       }
 
-      const traveledGeoJson = buildSpeedColoredFeatures(traveledPts);
+      const ratios = ro.fullCumRatios;
+      const baseIdx = binarySearchTimeIndex(ratios, safe);
+      const neededCommitted = Math.min(full.length, Math.max(1, baseIdx + 1));
 
-      if (!map.getSource("gps-route-full")) {
-        map.addSource("gps-route-full", { type: "geojson", data: fullGeoJson });
-        map.addLayer({
-          id: "gps-route-full-shadow",
-          type: "line",
-          source: "gps-route-full",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": "rgba(15, 23, 42, 0.28)",
-            "line-width": 8.5,
-          },
-        });
-        map.addLayer({
-          id: "gps-route-full-casing",
-          type: "line",
-          source: "gps-route-full",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": "#ffffff",
-            "line-width": 6.5,
-            "line-opacity": 0.88,
-          },
-        });
-        map.addLayer({
-          id: "gps-route-full-line",
-          type: "line",
-          source: "gps-route-full",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": "#64748b",
-            "line-width": 3,
-            "line-dasharray": [2, 1.5],
-          },
-        });
+      let tipLatLng = null;
+      if (customTip && Array.isArray(customTip) && customTip.length >= 2) {
+        tipLatLng = new gMaps.LatLng(customTip[1], customTip[0]);
       } else {
-        map.getSource("gps-route-full").setData(fullGeoJson);
+        const nextIdx = Math.min(full.length - 1, baseIdx + 1);
+        const r0 = ratios[baseIdx] ?? 0;
+        const r1 = ratios[nextIdx] ?? 1;
+        const segFrac = r1 > r0 ? Math.min(1, Math.max(0, (safe - r0) / (r1 - r0))) : 0;
+        const a = full[baseIdx];
+        const b = full[nextIdx];
+        tipLatLng = new gMaps.LatLng(
+          a.lat() + (b.lat() - a.lat()) * segFrac,
+          a.lng() + (b.lng() - a.lng()) * segFrac
+        );
       }
 
-      if (!map.getSource("gps-route-traveled")) {
-        map.addSource("gps-route-traveled", {
-          type: "geojson",
-          data: traveledGeoJson,
-        });
-        map.addLayer({
-          id: "gps-route-traveled-shadow",
-          type: "line",
-          source: "gps-route-traveled",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": "rgba(15, 23, 42, 0.42)",
-            "line-width": 10.5,
-          },
-        });
-        map.addLayer({
-          id: "gps-route-traveled-casing",
-          type: "line",
-          source: "gps-route-traveled",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": "#ffffff",
-            "line-width": 8,
-            "line-opacity": 0.96,
-          },
-        });
-        map.addLayer({
-          id: "gps-route-traveled-line",
-          type: "line",
-          source: "gps-route-traveled",
-          layout: { "line-join": "round", "line-cap": "round" },
-          paint: {
-            "line-color": ["coalesce", ["get", "color"], isCompleted ? "#2563eb" : "#10b981"],
-            "line-width": 5,
-          },
-        });
+      const curCommitted = ro.committedCount || 0;
+      const curLen = mvc.getLength();
 
-        registerRouteArrowImage(map);
-        if (!map.getLayer("gps-route-arrows") && map.hasImage(ROUTE_ARROW_IMAGE_ID)) {
-          map.addLayer({
-            id: "gps-route-arrows",
-            type: "symbol",
-            source: "gps-route-traveled",
-            layout: {
-              "symbol-placement": "line",
-              "symbol-spacing": 85,
-              "icon-image": ROUTE_ARROW_IMAGE_ID,
-              "icon-size": 0.72,
-              "icon-allow-overlap": false,
-              "icon-rotation-alignment": "map",
-              "icon-keep-upright": false,
-            },
-          });
+      if (neededCommitted < curCommitted || curLen === 0 || neededCommitted - curCommitted > 24) {
+        mvc.clear();
+        for (let i = 0; i < neededCommitted; i++) mvc.push(full[i]);
+        mvc.push(tipLatLng);
+      } else {
+        // Pop old interpolated tip if present beyond committed count
+        while (mvc.getLength() > curCommitted) {
+          mvc.pop();
         }
-      } else {
-        map.getSource("gps-route-traveled").setData(traveledGeoJson);
+        for (let i = curCommitted; i < neededCommitted; i++) {
+          mvc.push(full[i]);
+        }
+        mvc.push(tipLatLng);
       }
+      ro.committedCount = neededCommitted;
     },
     [isCompleted]
   );
 
-  // Place/update A, B (label above pin, higher z-index, "Delivered" at end; hides truck at end), and truck
+  const clearRouteOverlays = useCallback(() => {
+    const ro = routeOverlaysRef.current;
+    [
+      ro.fullShadow,
+      ro.fullCasing,
+      ro.fullCore,
+      ro.traveledShadow,
+      ro.traveledCasing,
+      ro.traveledCore,
+    ].forEach((poly) => poly?.setMap?.(null));
+    ro.fullShadow = null;
+    ro.fullCasing = null;
+    ro.fullCore = null;
+    ro.traveledShadow = null;
+    ro.traveledCasing = null;
+    ro.traveledCore = null;
+    ro.traveledMvc = null;
+    if (Array.isArray(ro.liveSegments)) {
+      ro.liveSegments.forEach((seg) => seg?.setMap?.(null));
+    }
+    ro.liveSegments = [];
+    ro.fullLatLngs = [];
+    ro.fullCumRatios = [];
+    ro.committedCount = 0;
+  }, []);
+
+  // Sync Google Maps Polylines (Completed uses zoom LOD + O(1) MVCArray progress; Live uses speed-grouped segments)
+  const syncRouteLayers = useCallback(
+    (map, rawPoints = [], simplifiedPoints = [], traveledIndex = 0, _force = false) => {
+      const gMaps = googleMapsApiRef.current;
+      const ro = routeOverlaysRef.current;
+      if (!map || !gMaps) return;
+
+      if (!Array.isArray(rawPoints) || rawPoints.length === 0) {
+        syncedRoutePointsRef.current = null;
+        clearRouteOverlays();
+        return;
+      }
+
+      syncedRoutePointsRef.current = rawPoints;
+
+      let baseDisplay = simplifiedPoints;
+      let activeMeta = null;
+      if (isCompleted) {
+        const curZoom = map.getZoom?.() ?? 10;
+        const tier = getLodTierForZoom(curZoom, activeLodTierRef.current);
+        activeLodTierRef.current = tier;
+        const lodArr = displayLodsRef.current?.[tier];
+        activeMeta = displayLodsRef.current?.meta?.[tier] || null;
+        if (Array.isArray(lodArr) && lodArr.length > 0) {
+          baseDisplay = lodArr;
+          displayPointsRef.current = lodArr;
+        }
+        activeLodMetaRef.current = activeMeta;
+      }
+
+      if (!Array.isArray(baseDisplay) || baseDisplay.length === 0) {
+        baseDisplay = rawPoints.map((p, i) => ({ ...p, rawIndex: i }));
+      }
+
+      const fullLatLngs = baseDisplay.map((p) => new gMaps.LatLng(p.lat, p.lng));
+
+      if (isCompleted) {
+        const lookup = replayLookupRef.current;
+        const clampedIdx = Math.min(Math.max(0, traveledIndex), rawPoints.length - 1);
+        const initialRatio = computeLodProgressRatio(
+          activeMeta,
+          rawPoints,
+          clampedIdx,
+          clampedIdx,
+          0
+        );
+
+        const n = baseDisplay.length;
+        const ratios = new Array(n).fill(0);
+        const totalKm = activeMeta?.totalDistKm || lookup?.totalDistKm || 0;
+        if (activeMeta?.cumDistKm && activeMeta.cumDistKm.length === n && totalKm > 0) {
+          for (let i = 0; i < n; i++) ratios[i] = activeMeta.cumDistKm[i] / totalKm;
+        } else if (n > 1) {
+          for (let i = 0; i < n; i++) ratios[i] = i / (n - 1);
+        }
+        ro.fullLatLngs = fullLatLngs;
+        ro.fullCumRatios = ratios;
+
+        const arrowIcon = {
+          icon: {
+            path: gMaps.SymbolPath.FORWARD_OPEN_ARROW,
+            scale: 2.1,
+            strokeColor: "#ffffff",
+            strokeWeight: 1.8,
+            strokeOpacity: 0.9,
+          },
+          offset: "40px",
+          repeat: "95px",
+        };
+        const dashIcon = {
+          icon: {
+            path: "M 0,-1 0,1",
+            strokeColor: "#64748b",
+            strokeOpacity: 0.92,
+            strokeWeight: 3,
+            scale: 3,
+          },
+          offset: "0",
+          repeat: "14px",
+        };
+
+        if (!ro.fullShadow) {
+          ro.fullShadow = new gMaps.Polyline({
+            map,
+            path: fullLatLngs,
+            strokeColor: "#0f172a",
+            strokeOpacity: 0.28,
+            strokeWeight: 8.5,
+            clickable: false,
+            zIndex: 1,
+          });
+          ro.fullCasing = new gMaps.Polyline({
+            map,
+            path: fullLatLngs,
+            strokeColor: "#ffffff",
+            strokeOpacity: 0.88,
+            strokeWeight: 6.5,
+            clickable: false,
+            zIndex: 2,
+          });
+          ro.fullCore = new gMaps.Polyline({
+            map,
+            path: fullLatLngs,
+            strokeOpacity: 0,
+            icons: [dashIcon, arrowIcon],
+            clickable: false,
+            zIndex: 3,
+          });
+        } else {
+          ro.fullShadow.setPath(fullLatLngs);
+          ro.fullCasing.setPath(fullLatLngs);
+          ro.fullCore.setPath(fullLatLngs);
+        }
+
+        if (!ro.traveledMvc) {
+          ro.traveledMvc = new gMaps.MVCArray();
+          ro.traveledShadow = new gMaps.Polyline({
+            map,
+            path: ro.traveledMvc,
+            strokeColor: "#0f172a",
+            strokeOpacity: 0.4,
+            strokeWeight: 10.5,
+            clickable: false,
+            zIndex: 4,
+          });
+          ro.traveledCasing = new gMaps.Polyline({
+            map,
+            path: ro.traveledMvc,
+            strokeColor: "#ffffff",
+            strokeOpacity: 0.96,
+            strokeWeight: 8,
+            clickable: false,
+            zIndex: 5,
+          });
+          ro.traveledCore = new gMaps.Polyline({
+            map,
+            path: ro.traveledMvc,
+            strokeColor: "#2563eb",
+            strokeOpacity: 0.96,
+            strokeWeight: 5,
+            clickable: false,
+            zIndex: 6,
+          });
+        }
+
+        ro.committedCount = 0;
+        lastTrimProgressRef.current = -1;
+        const tipPt = rawPoints[clampedIdx];
+        syncCompletedRouteProgress(
+          map,
+          initialRatio,
+          tipPt ? [tipPt.lng, tipPt.lat] : null
+        );
+        return;
+      }
+
+      // Live mode: speed-colored grouped segments over continuous casing & directional arrows
+      const clampedIdx = Math.min(Math.max(0, traveledIndex), rawPoints.length - 1);
+      let traveledPts = baseDisplay.filter((p) => (p.rawIndex ?? 0) <= clampedIdx);
+      const tipPt = rawPoints[clampedIdx];
+      const lastDisplay = traveledPts[traveledPts.length - 1];
+      if (
+        tipPt &&
+        (!lastDisplay || lastDisplay.lng !== tipPt.lng || lastDisplay.lat !== tipPt.lat)
+      ) {
+        traveledPts = [...traveledPts, tipPt];
+      }
+
+      const traveledLatLngs = traveledPts.map((p) => new gMaps.LatLng(p.lat, p.lng));
+      const liveArrowIcon = {
+        icon: {
+          path: gMaps.SymbolPath.FORWARD_OPEN_ARROW,
+          scale: 2.1,
+          strokeColor: "#ffffff",
+          strokeWeight: 1.8,
+          strokeOpacity: 0.95,
+        },
+        offset: "40px",
+        repeat: "95px",
+      };
+
+      if (!ro.fullShadow) {
+        ro.fullShadow = new gMaps.Polyline({
+          map,
+          path: traveledLatLngs,
+          strokeColor: "#0f172a",
+          strokeOpacity: 0.4,
+          strokeWeight: 10.5,
+          clickable: false,
+          zIndex: 4,
+        });
+        ro.fullCasing = new gMaps.Polyline({
+          map,
+          path: traveledLatLngs,
+          strokeColor: "#ffffff",
+          strokeOpacity: 0.96,
+          strokeWeight: 8,
+          icons: [liveArrowIcon],
+          clickable: false,
+          zIndex: 5,
+        });
+      } else {
+        ro.fullShadow.setPath(traveledLatLngs);
+        ro.fullCasing.setPath(traveledLatLngs);
+      }
+
+      if (Array.isArray(ro.liveSegments)) {
+        ro.liveSegments.forEach((seg) => seg?.setMap?.(null));
+      }
+      const nextSegs = [];
+      if (traveledPts.length >= 2) {
+        let runColor = getSpeedColor(traveledPts[1].speed);
+        let runPath = [traveledLatLngs[0], traveledLatLngs[1]];
+        for (let i = 2; i < traveledPts.length; i++) {
+          const c = getSpeedColor(traveledPts[i].speed);
+          if (c === runColor) {
+            runPath.push(traveledLatLngs[i]);
+          } else {
+            nextSegs.push(
+              new gMaps.Polyline({
+                map,
+                path: runPath,
+                strokeColor: runColor,
+                strokeOpacity: 0.95,
+                strokeWeight: 5,
+                clickable: false,
+                zIndex: 6,
+              })
+            );
+            runColor = c;
+            runPath = [traveledLatLngs[i - 1], traveledLatLngs[i]];
+          }
+        }
+        nextSegs.push(
+          new gMaps.Polyline({
+            map,
+            path: runPath,
+            strokeColor: runColor,
+            strokeOpacity: 0.95,
+            strokeWeight: 5,
+            clickable: false,
+            zIndex: 6,
+          })
+        );
+      }
+      ro.liveSegments = nextSegs;
+    },
+    [isCompleted, clearRouteOverlays, syncCompletedRouteProgress]
+  );
+
+  // Place/update A, B (elevated above pin near truck/delivered), and top-down truck via Google OverlayView
   const updateMarkersDirect = useCallback(
-    (map, rawPts, idx, durationMs = 550, customCoord = null, customBearing = null) => {
-      if (!map || !mapReadyRef.current || rawPts.length === 0) return;
+    (map, rawPts, idx, durationMs = 500, customCoord = null, replayMeta = null) => {
+      const gMaps = googleMapsApiRef.current;
+      if (!map || !gMaps || !mapReadyRef.current || rawPts.length === 0) return;
 
       const firstPt = rawPts[0];
       const lastPt = rawPts[rawPts.length - 1];
       const safeIdx = Math.min(Math.max(0, idx), rawPts.length - 1);
       const atCompletedEnd = isCompleted && safeIdx >= rawPts.length - 1 && !customCoord;
+      const currentPt = rawPts[safeIdx] || lastPt;
+      const targetLng = customCoord ? customCoord[0] : currentPt.lng;
+      const targetLat = customCoord ? customCoord[1] : currentPt.lat;
 
+      const distToDestKm = lastPt
+        ? haversineKm({ lat: targetLat, lng: targetLng }, lastPt)
+        : Infinity;
+      const nearOrAtDest = atCompletedEnd || distToDestKm <= 0.06;
+
+      const originKey = `${firstPt.lng}|${firstPt.lat}|${originLabel}`;
       if (!originMarkerRef.current) {
         const wrap = document.createElement("div");
-        wrap.className = "gps-pin-wrap is-origin";
+        wrap.className = "gps-pin-wrap is-origin gps-marker-pin-root";
         const badge = document.createElement("span");
         badge.className = "gps-pin-badge";
         badge.textContent = "A";
@@ -664,17 +1138,27 @@ export default function VehicleGpsTrackingModal({
         wrap.appendChild(badge);
         wrap.appendChild(label);
 
-        const marker = new mapboxgl.Marker({ element: wrap, anchor: "bottom" })
-          .setLngLat([firstPt.lng, firstPt.lat])
-          .setPopup(
-            new mapboxgl.Popup({ offset: 22 }).setHTML(
-              `<strong>Start: ${originLabel.replace(/</g, "&lt;")}</strong><br/>${formatShortDateTimeIST(firstPt.time)} IST`
-            )
-          )
-          .addTo(map);
-        marker.getElement().classList.add("gps-marker-pin-root");
+        const marker = createGoogleHtmlMarker(gMaps, map, {
+          element: wrap,
+          lat: firstPt.lat,
+          lng: firstPt.lng,
+          anchor: "bottom",
+          zIndex: 12,
+        });
+        wrap.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (infoWindowRef.current) {
+            infoWindowRef.current.setContent(
+              `<div style="font-size:12px;line-height:1.4;color:#0f172a"><strong>Start: ${originLabel.replace(/</g, "&lt;")}</strong><br/>${formatShortDateTimeIST(firstPt.time)} IST</div>`
+            );
+            infoWindowRef.current.setPosition(marker.getPosition());
+            infoWindowRef.current.open(map);
+          }
+        });
         originMarkerRef.current = marker;
-      } else {
+        lastOriginPinKeyRef.current = originKey;
+      } else if (lastOriginPinKeyRef.current !== originKey) {
+        lastOriginPinKeyRef.current = originKey;
         originMarkerRef.current.setLngLat([firstPt.lng, firstPt.lat]);
         const labelEl = originMarkerRef.current.getElement()?.querySelector(".gps-pin-label");
         if (labelEl) labelEl.textContent = originLabel;
@@ -682,9 +1166,10 @@ export default function VehicleGpsTrackingModal({
 
       if (isCompleted && rawPts.length > 1) {
         const destText = atCompletedEnd ? `Delivered · ${destLabel}` : destLabel;
+        const destKey = `${lastPt.lng}|${lastPt.lat}|${destText}|${nearOrAtDest ? 1 : 0}|${atCompletedEnd ? 1 : 0}`;
         if (!destMarkerRef.current) {
           const stack = document.createElement("div");
-          stack.className = "gps-dest-pin-stack";
+          stack.className = `gps-dest-pin-stack gps-marker-pin-root ${nearOrAtDest ? "is-near-truck" : ""}`;
 
           const card = document.createElement("div");
           card.className = `gps-dest-card ${atCompletedEnd ? "is-delivered" : ""}`;
@@ -706,78 +1191,188 @@ export default function VehicleGpsTrackingModal({
           stack.appendChild(stem);
           stack.appendChild(dot);
 
-          const marker = new mapboxgl.Marker({ element: stack, anchor: "bottom" })
-            .setLngLat([lastPt.lng, lastPt.lat])
-            .setPopup(
-              new mapboxgl.Popup({ offset: 28 }).setHTML(
-                `<strong>Delivered: ${destLabel.replace(/</g, "&lt;")}</strong><br/>${formatShortDateTimeIST(lastPt.time)} IST`
-              )
-            )
-            .addTo(map);
-          marker.getElement().classList.add("gps-marker-pin-root");
+          const marker = createGoogleHtmlMarker(gMaps, map, {
+            element: stack,
+            lat: lastPt.lat,
+            lng: lastPt.lng,
+            anchor: "bottom",
+            zIndex: 14,
+          });
+          stack.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (infoWindowRef.current) {
+              infoWindowRef.current.setContent(
+                `<div style="font-size:12px;line-height:1.4;color:#0f172a"><strong>Delivered: ${destLabel.replace(/</g, "&lt;")}</strong><br/>${formatShortDateTimeIST(lastPt.time)} IST</div>`
+              );
+              infoWindowRef.current.setPosition(marker.getPosition());
+              infoWindowRef.current.open(map);
+            }
+          });
           destMarkerRef.current = marker;
-        } else {
+          lastDestPinKeyRef.current = destKey;
+        } else if (lastDestPinKeyRef.current !== destKey) {
+          lastDestPinKeyRef.current = destKey;
           destMarkerRef.current.setLngLat([lastPt.lng, lastPt.lat]);
           const rootEl = destMarkerRef.current.getElement();
           const cardEl = rootEl?.querySelector(".gps-dest-card");
           const labelEl = rootEl?.querySelector(".gps-dest-label");
+          rootEl?.classList.toggle("is-near-truck", nearOrAtDest);
           if (cardEl) cardEl.classList.toggle("is-delivered", atCompletedEnd);
           if (labelEl) labelEl.textContent = destText;
         }
       } else if (destMarkerRef.current) {
         destMarkerRef.current.remove();
         destMarkerRef.current = null;
+        lastDestPinKeyRef.current = "";
       }
 
-      if (atCompletedEnd) {
-        if (truckMarkerRef.current) {
-          truckMarkerRef.current.getElement().style.display = "none";
-        }
-      } else {
-        const currentPt = rawPts[safeIdx] || lastPt;
-        const targetLng = customCoord ? customCoord[0] : currentPt.lng;
-        const targetLat = customCoord ? customCoord[1] : currentPt.lat;
+      // Compute stabilized heading (15-20m span, <3km/h stop guard, >=150° 2-pt glitch filter)
+      const nextHeadingState = evaluateStabilizedHeading(rawPts, safeIdx, headingStateRef.current, {
+        tipCoord: customCoord,
+        replaySegNextIdx: replayMeta?.replaySegNextIdx ?? null,
+      });
+      headingStateRef.current = nextHeadingState;
+      const targetBearing = nextHeadingState.hasValidHeading ? nextHeadingState.heading : 0;
 
-        let targetBearing = customBearing ?? truckAnimStateRef.current.bearing ?? 0;
-        if (customBearing == null) {
-          for (let i = safeIdx - 1; i >= 0; i--) {
-            const prev = rawPts[i];
-            if (
-              Math.abs(currentPt.lng - prev.lng) > 1e-5 ||
-              Math.abs(currentPt.lat - prev.lat) > 1e-5
-            ) {
-              targetBearing = computeBearingDeg(prev, currentPt);
-              break;
-            }
+      const nowMs = Date.now();
+      const visualState = resolveTruckVisualState(currentPt, isCompleted, atCompletedEnd, nowMs);
+      lastTruckVisualStateRef.current = visualState;
+      const updatedText = buildUpdatedTimeText(currentPt, nowMs);
+      const lastSeenShort = currentPt?.time ? formatRelativePing(currentPt.time, nowMs) : "";
+
+      // Rule #10: Update camera FIRST, then truck, inside the exact same RAF tick
+      if (hasFittedInitialBoundsRef.current && followVehicleRef.current) {
+        const curZoom = map.getZoom?.() ?? 12;
+        if (!isCompleted) {
+          applyMapPaddingIfNeeded(map, visibleMapPadding);
+          const nextZoom = curZoom < 7 ? 11 : curZoom;
+          markProgrammaticMove(map, prefersReducedMotion ? 100 : 450);
+          const centered = offsetCenterForPadding(targetLat, targetLng, nextZoom, visibleMapPadding);
+          if (nextZoom !== curZoom) {
+            map.moveCamera({ center: centered, zoom: nextZoom });
+          } else {
+            map.panTo(centered);
+          }
+        } else if (
+          replayMeta?.dtSec > 0 &&
+          !atCompletedEnd &&
+          !replayMeta?.isPlaybackEnd &&
+          debugTogglesRef.current.cameraFollow &&
+          !isInitialPlayTransitionRef.current &&
+          !isProgrammaticMoveRef.current
+        ) {
+          const curCenter = map.getCenter?.();
+          const step = stepPlaybackCamera({
+            camLng: cameraFollowRef.current.lng,
+            camLat: cameraFollowRef.current.lat,
+            targetLng,
+            targetLat,
+            dtSec: replayMeta.dtSec,
+            speed: replayMeta.speed || 1,
+            zoom: curZoom,
+            prefersReducedMotion,
+            centerLng: curCenter?.lng?.(),
+            centerLat: curCenter?.lat?.(),
+            projectFn: ([lng, lat]) => projectLngLatMercator(lng, lat, curZoom),
+            unprojectFn: ([x, y]) => unprojectMercatorPx(x, y, curZoom),
+          });
+          cameraFollowRef.current = { lng: step.nextCamLng, lat: step.nextCamLat };
+          if (step.skippedSubPixel && debugCountersRef.current) {
+            debugCountersRef.current.skippedSubPixelMoves += 1;
+          }
+          if (step.moved && step.centerToSet) {
+            const padded = offsetCenterForPadding(
+              step.centerToSet[1],
+              step.centerToSet[0],
+              curZoom,
+              visibleMapPadding
+            );
+            map.moveCamera({ center: padded });
           }
         }
+      }
 
-        if (!truckMarkerRef.current) {
-          const el = document.createElement("div");
-          el.className = `gps-marker-truck ${!isCompleted ? "is-live" : ""}`;
-          el.innerHTML = `${
-            !isCompleted && !prefersReducedMotion
-              ? '<span class="truck-pulse-ring"></span><span class="truck-pulse-ring-delayed"></span>'
-              : ""
-          }<span class="truck-rotator"><span class="truck-badge">${TRUCK_MARKER_SVG}</span></span>`;
-          truckMarkerRef.current = new mapboxgl.Marker({ element: el })
-            .setLngLat([targetLng, targetLat])
-            .addTo(map);
-          animateTruckTo(targetLng, targetLat, targetBearing, 0);
-        } else {
-          truckMarkerRef.current.getElement().style.display = "flex";
-          animateTruckTo(targetLng, targetLat, targetBearing, durationMs);
-        }
+      if (!truckMarkerOverlayRef.current) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "gps-marker-truck";
+        btn.innerHTML = `
+          <span class="truck-zoom-shell">
+            <span class="truck-glow-aura" aria-hidden="true"></span>
+            <span class="truck-pulse-ring" aria-hidden="true"></span>
+            <span class="truck-rotator" aria-hidden="true">
+              <span class="truck-headlight-cone"></span>
+              <span class="truck-svg-host">${TRUCK_TOP_DOWN_SVG}</span>
+            </span>
+          </span>
+          <span class="truck-last-seen-label" aria-hidden="true"></span>
+          <span class="truck-tooltip" role="tooltip">
+            <span class="truck-tooltip-veh"></span>
+            <span class="truck-tooltip-time"></span>
+          </span>
+        `;
 
-        if (hasFittedInitialBoundsRef.current && !isCompleted && followVehicleRef.current) {
-          map.setPadding(visibleMapPadding);
-          const currentZoom = map.getZoom();
-          map.easeTo({
-            center: [targetLng, targetLat],
-            ...(currentZoom < 7 ? { zoom: 11 } : {}),
-            duration: prefersReducedMotion ? 0 : 650,
-          });
-        }
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const willOpen = !btn.classList.contains("is-tooltip-open");
+          btn.classList.toggle("is-tooltip-open", willOpen);
+          if (tooltipTimerRef.current) {
+            clearTimeout(tooltipTimerRef.current);
+            tooltipTimerRef.current = null;
+          }
+          if (willOpen) {
+            tooltipTimerRef.current = setTimeout(() => {
+              btn.classList.remove("is-tooltip-open");
+              tooltipTimerRef.current = null;
+            }, 4500);
+          }
+          if (isPhonePortraitRef.current && sheetSnapRef.current === "peek") {
+            commitSheetSnapRef.current("half");
+          }
+        });
+
+        truckOverlayElRef.current = btn;
+        truckMarkerOverlayRef.current = createGoogleHtmlMarker(gMaps, map, {
+          element: btn,
+          lat: targetLat,
+          lng: targetLng,
+          anchor: "center",
+          zIndex: 25,
+        });
+
+        applyTruckMarkerAppearance(btn, {
+          visualState,
+          vehicleText: vehicleNoRef.current,
+          updatedText,
+          lastSeenShort,
+          hasValidHeading: nextHeadingState.hasValidHeading,
+        });
+        animateTruckTo(
+          targetLng,
+          targetLat,
+          targetBearing,
+          0,
+          null,
+          nextHeadingState.hasValidHeading
+        );
+      } else {
+        const el = truckOverlayElRef.current;
+        if (el && el.style.display !== "flex") el.style.display = "flex";
+        applyTruckMarkerAppearance(el, {
+          visualState,
+          vehicleText: vehicleNoRef.current,
+          updatedText,
+          lastSeenShort,
+          hasValidHeading: nextHeadingState.hasValidHeading,
+        });
+        animateTruckTo(
+          targetLng,
+          targetLat,
+          targetBearing,
+          atCompletedEnd ? 0 : durationMs,
+          atCompletedEnd ? null : replayMeta,
+          nextHeadingState.hasValidHeading
+        );
       }
 
       if (!hasFittedInitialBoundsRef.current) {
@@ -789,6 +1384,8 @@ export default function VehicleGpsTrackingModal({
       isCompleted,
       originLabel,
       destLabel,
+      applyMapPaddingIfNeeded,
+      markProgrammaticMove,
       animateTruckTo,
       handleFitBounds,
       prefersReducedMotion,
@@ -804,6 +1401,7 @@ export default function VehicleGpsTrackingModal({
     errorMsg,
     streamStatus,
     points,
+    replayLookup,
     historySummary,
     trackingHistory,
     tripWindow,
@@ -820,20 +1418,26 @@ export default function VehicleGpsTrackingModal({
     mapReadyRef,
     pointsRef,
     displayPointsRef,
+    displayLodsRef,
     hasFittedInitialBoundsRef,
     syncRouteLayers,
     updateMarkersDirect,
     prefersReducedMotion,
     onResetPlaybackForLoad: () => replayHookApiRef.current.resetReplayForNewLoad?.(),
-    onCompletedHistoryLoaded: (pts) => replayHookApiRef.current.syncCompletedEnd?.(pts),
+    onCompletedHistoryLoaded: (pts, loadedLookup) =>
+      replayHookApiRef.current.syncCompletedEnd?.(pts, loadedLookup),
     onResetTruckAnimation: resetTruckAnimation,
   });
+
+  replayLookupRef.current = replayLookup;
 
   const {
     playbackIdx,
     isPlaying,
+    setIsPlaying,
     playbackSpeed,
     setPlaybackSpeed,
+    preparePlaybackFromIndex,
     handlePlayToggle,
     handleSeek,
     handleReset,
@@ -842,132 +1446,34 @@ export default function VehicleGpsTrackingModal({
   } = useReplayClock({
     isCompleted,
     points,
+    replayLookup,
     mapReady,
     mapRef,
     mapReadyRef,
     displayPointsRef,
+    activeLodMetaRef,
+    syncedRoutePointsRef,
     truckAnimStateRef,
     syncRouteLayers,
+    syncCompletedRouteProgress,
     updateMarkersDirect,
   });
 
+  isPlayingRef.current = isPlaying;
   replayHookApiRef.current = { resetReplayForNewLoad, syncCompletedEnd };
 
   useEffect(() => {
     playbackIdxForStyleRef.current = playbackIdx;
   }, [playbackIdx]);
 
-  // 5s watchdog for custom novusha styles -> fall back to streets-v12 if 0 base tiles load
-  const startTileWatchdog = useCallback((styleUrl) => {
-    if (fallbackTimerRef.current) {
-      clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
-    tileLoadedRef.current = false;
-
-    if (typeof styleUrl === "string" && styleUrl.includes("styles/novusha/")) {
-      fallbackTimerRef.current = setTimeout(() => {
-        if (!tileLoadedRef.current && mapRef.current) {
-          console.warn(
-            "[GPS Map] 0 base tiles loaded within 5s for custom novusha style; falling back to streets-v12."
-          );
-          setUsingStandardFallback(true);
-          setMapStyle(STANDARD_FALLBACK_STYLE);
-        }
-      }, 5000);
-    }
-  }, []);
-
-  // Initialize Mapbox once portal DOM container mounts + clean up on close/unmount
+  // Initialize Google Maps once portal DOM container mounts + clean up on close/unmount
   useEffect(() => {
     if (!open || !mapContainerEl) return undefined;
 
-    const token = process.env.REACT_APP_MAPBOX_ACCESS_TOKEN || "";
-    const tokenPrefix = token ? `${token.slice(0, 14)}...` : "missing";
-    currentStyleRef.current = mapStyle;
-    isInitialStyleMountRef.current = true;
-
-    const map = new mapboxgl.Map({
-      container: mapContainerEl,
-      accessToken: token,
-      style: mapStyle,
-      center: [78.9629, 20.5937],
-      zoom: 4.3,
-      attributionControl: false,
-    });
-
-    mapRef.current = map;
-    startTileWatchdog(mapStyle);
-
-    const rafId = requestAnimationFrame(() => map.resize());
-    const animResizeTimer = setTimeout(() => {
-      if (mapRef.current) mapRef.current.resize();
-    }, 350);
-
-    const handleStyleLoad = () => {
-      map.resize();
-      map.setPadding(visibleMapPadding);
-      mapReadyRef.current = true;
-      registerRouteArrowImage(map);
-      syncRouteLayers(
-        map,
-        pointsRef.current,
-        displayPointsRef.current,
-        isCompleted ? playbackIdxForStyleRef.current : Math.max(0, pointsRef.current.length - 1),
-        true
-      );
-      if (pointsRef.current.length > 0) {
-        updateMarkersDirect(
-          map,
-          pointsRef.current,
-          isCompleted ? playbackIdxForStyleRef.current : Math.max(0, pointsRef.current.length - 1),
-          0
-        );
-      }
-      setMapError("");
-      setMapReady(true);
-    };
-
-    const handleSourceData = (e) => {
-      if (
-        e?.sourceId &&
-        !["gps-route-full", "gps-route-traveled"].includes(e.sourceId) &&
-        (e.tile || e.isSourceLoaded)
-      ) {
-        tileLoadedRef.current = true;
-        if (fallbackTimerRef.current) {
-          clearTimeout(fallbackTimerRef.current);
-          fallbackTimerRef.current = null;
-        }
-      }
-    };
-
-    const handleMapError = (e) => {
-      const msg = e?.error?.message || (typeof e?.error === "string" ? e.error : "");
-      const status = e?.error?.status;
-      if (msg && msg.toLowerCase().includes("styleimagemissing")) return;
-
-      if (status === 401 || status === 403) {
-        setMapError(
-          `Mapbox ${status} (${msg || "Forbidden"}) — token (${tokenPrefix}) may be restricted for ${window.location.origin}`
-        );
-      } else if (msg) {
-        setMapError(msg);
-      }
-
-      if (
-        typeof currentStyleRef.current === "string" &&
-        currentStyleRef.current.includes("styles/novusha/") &&
-        (status === 404 || msg.toLowerCase().includes("style"))
-      ) {
-        setUsingStandardFallback(true);
-        setMapStyle(STANDARD_FALLBACK_STYLE);
-      }
-    };
-
-    const handleDragOrZoomStart = (e) => {
-      if (e?.originalEvent) setFollowVehicle(false);
-    };
+    let cancelled = false;
+    let resizeObserver = null;
+    let detachInstrument = null;
+    const listeners = [];
 
     const handleVisibilityChange = () => {
       const anim = truckAnimStateRef.current;
@@ -977,7 +1483,7 @@ export default function VehicleGpsTrackingModal({
           anim.rafId = null;
         }
       } else if (
-        truckMarkerRef.current &&
+        truckOverlayElRef.current &&
         anim.targetLng != null &&
         anim.targetLat != null &&
         (anim.lng !== anim.targetLng || anim.lat !== anim.targetLat)
@@ -985,66 +1491,192 @@ export default function VehicleGpsTrackingModal({
         anim.lng = anim.targetLng;
         anim.lat = anim.targetLat;
         anim.bearing = anim.targetBearing;
-        truckMarkerRef.current.setLngLat([anim.targetLng, anim.targetLat]);
-        const rotatorEl = truckMarkerRef.current.getElement()?.querySelector(".truck-rotator");
-        if (rotatorEl) rotatorEl.style.transform = `rotate(${anim.targetBearing}deg)`;
+        syncTruckOverlayProjection(mapRef.current, anim.targetBearing);
       }
     };
 
-    const checkHudOverlapAndResize = () => {
-      if (mapRef.current) mapRef.current.resize();
+    const checkHudOverlapAndResize = (isFromObserver = false) => {
+      if (isFromObserver === true && debugCountersRef.current) {
+        debugCountersRef.current.resizeObserverCallbacks += 1;
+      }
+      const rect = mapContainerEl.getBoundingClientRect();
+      const curW = Math.round(rect.width * 10) / 10;
+      const curH = Math.round(rect.height * 10) / 10;
+      const prev = lastStageSizeRef.current;
+      const deltaPx = Math.max(Math.abs(curW - prev.w), Math.abs(curH - prev.h));
+
+      if (deltaPx > 1 && debugTogglesRef.current.resizeObserverResize) {
+        lastStageSizeRef.current = { w: curW, h: curH };
+        if (resizeRafRef.current) cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = requestAnimationFrame(() => {
+          resizeRafRef.current = null;
+          if (mapRef.current && googleMapsApiRef.current) {
+            googleMapsApiRef.current.event.trigger(mapRef.current, "resize");
+          }
+        });
+      }
+
       const stageW = mapContainerEl.clientWidth || 0;
       const hudW = hudPillRef.current?.offsetWidth || 0;
       const controlsW = isPhoneAny ? 56 : 50;
       setIsHudColliding(stageW > 0 && (stageW < 340 || hudW + controlsW + 32 > stageW));
     };
 
-    map.on("style.load", handleStyleLoad);
-    map.on("sourcedata", handleSourceData);
-    map.on("error", handleMapError);
-    map.on("dragstart", handleDragOrZoomStart);
-    map.on("zoomstart", handleDragOrZoomStart);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
+    currentStyleRef.current = mapStyle;
+    isInitialStyleMountRef.current = true;
+    setMapError("");
 
-    let resizeObserver = null;
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(checkHudOverlapAndResize);
-      resizeObserver.observe(mapContainerEl);
-    }
-    checkHudOverlapAndResize();
+    const unsubAuth = subscribeGoogleMapsAuthError((authMsg) => {
+      if (!cancelled) {
+        setMapError(authMsg);
+        setMapReady(true);
+      }
+    });
+
+    loadGoogleMapsApi(process.env.REACT_APP_GOOGLE_MAPS_API_KEY)
+      .then((gMaps) => {
+        if (cancelled || !mapContainerEl) return;
+
+        googleMapsApiRef.current = gMaps;
+        const map = new gMaps.Map(mapContainerEl, {
+          center: { lat: 20.5937, lng: 78.9629 },
+          zoom: 5,
+          ...getGoogleMapOptionsForStyle(currentStyleRef.current),
+          disableDefaultUI: true,
+          gestureHandling: "greedy",
+          keyboardShortcuts: true,
+          clickableIcons: false,
+          fullscreenControl: false,
+          streetViewControl: false,
+          mapTypeControl: false,
+          zoomControl: false,
+        });
+
+        infoWindowRef.current = new gMaps.InfoWindow();
+        mapRef.current = map;
+        detachInstrument = debugEnabled
+          ? attachMapDebugInstrument(map, debugCountersRef)
+          : null;
+
+        const rect = mapContainerEl.getBoundingClientRect();
+        lastStageSizeRef.current = { w: rect.width || 0, h: rect.height || 0 };
+        appliedPaddingKeyRef.current = "";
+        syncedRoutePointsRef.current = null;
+        applyMapPaddingIfNeeded(map, visibleMapPadding);
+        mapReadyRef.current = true;
+
+        if (pointsRef.current.length > 0) {
+          const targetIdx = isCompleted
+            ? playbackIdxForStyleRef.current
+            : Math.max(0, pointsRef.current.length - 1);
+          syncRouteLayers(
+            map,
+            pointsRef.current,
+            displayPointsRef.current,
+            targetIdx,
+            true
+          );
+          updateMarkersDirect(map, pointsRef.current, targetIdx, 0);
+        }
+
+        listeners.push(
+          map.addListener("dragstart", () => {
+            if (!isProgrammaticMoveRef.current) {
+              cameraFollowRef.current = { lng: null, lat: null };
+              setFollowVehicle(false);
+            }
+          }),
+          map.addListener("zoom_changed", () => {
+            syncTruckOverlayProjection(map);
+          }),
+          map.addListener("idle", () => {
+            if (
+              !isCompleted ||
+              !mapReadyRef.current ||
+              pointsRef.current.length === 0 ||
+              isPlayingRef.current ||
+              !debugTogglesRef.current.lodSwitching ||
+              isProgrammaticMoveRef.current
+            ) {
+              return;
+            }
+            const nextTier = getLodTierForZoom(
+              map.getZoom?.() ?? 10,
+              activeLodTierRef.current
+            );
+            if (nextTier !== activeLodTierRef.current) {
+              syncRouteLayers(
+                map,
+                pointsRef.current,
+                displayPointsRef.current,
+                playbackIdxForStyleRef.current,
+                true
+              );
+            }
+          }),
+          map.addListener("click", () => {
+            const el = truckOverlayElRef.current;
+            if (el?.classList.contains("is-tooltip-open")) {
+              el.classList.remove("is-tooltip-open");
+            }
+            infoWindowRef.current?.close?.();
+            if (tooltipTimerRef.current) {
+              clearTimeout(tooltipTimerRef.current);
+              tooltipTimerRef.current = null;
+            }
+          })
+        );
+
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+
+        if (typeof ResizeObserver !== "undefined") {
+          resizeObserver = new ResizeObserver(() => checkHudOverlapAndResize(true));
+          resizeObserver.observe(mapContainerEl);
+        }
+        checkHudOverlapAndResize(false);
+
+        setMapReady(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setMapError(err?.message || "Failed to load Google Maps.");
+        setMapReady(true);
+      });
 
     return () => {
-      cancelAnimationFrame(rafId);
-      clearTimeout(animResizeTimer);
-      if (fallbackTimerRef.current) {
-        clearTimeout(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
+      cancelled = true;
+      unsubAuth();
+      if (resizeRafRef.current) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
       }
+      detachInstrument?.();
       resizeObserver?.disconnect();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      map.off("style.load", handleStyleLoad);
-      map.off("sourcedata", handleSourceData);
-      map.off("error", handleMapError);
-      map.off("dragstart", handleDragOrZoomStart);
-      map.off("zoomstart", handleDragOrZoomStart);
+      listeners.forEach((l) => l?.remove?.());
       mapReadyRef.current = false;
       setMapReady(false);
       setMapError("");
-      setUsingStandardFallback(false);
       resetTruckAnimation();
-      originMarkerRef.current?.remove();
-      destMarkerRef.current?.remove();
-      truckMarkerRef.current?.remove();
+      clearRouteOverlays();
+      infoWindowRef.current?.close?.();
+      infoWindowRef.current = null;
+      originMarkerRef.current?.remove?.();
+      destMarkerRef.current?.remove?.();
+      truckMarkerOverlayRef.current?.remove?.();
       originMarkerRef.current = null;
       destMarkerRef.current = null;
-      truckMarkerRef.current = null;
-      map.remove();
+      truckMarkerOverlayRef.current = null;
+      truckOverlayElRef.current = null;
+      if (mapRef.current && googleMapsApiRef.current?.event) {
+        googleMapsApiRef.current.event.clearInstanceListeners(mapRef.current);
+      }
       mapRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mapContainerEl]);
 
-  // Switch map style without tearing down modal state
+  // Switch Google Map style (Day / Dusk / Satellite) instantaneously without tearing down polylines or state
   useEffect(() => {
     if (isInitialStyleMountRef.current) {
       isInitialStyleMountRef.current = false;
@@ -1054,38 +1686,51 @@ export default function VehicleGpsTrackingModal({
     if (!map) return;
 
     currentStyleRef.current = mapStyle;
-    mapReadyRef.current = false;
-    setMapReady(false);
-    startTileWatchdog(mapStyle);
-    map.setStyle(mapStyle);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    map.setOptions(getGoogleMapOptionsForStyle(mapStyle));
   }, [mapStyle]);
 
-  // Map follows the sheet on every snap change, resize, orientationchange, or fullscreen change:
-  // Completed => fitBounds in visible area; Live + Follow => easeTo center in visible area.
+  // Map follows the sheet ONLY on snap, viewport breakpoint, orientation, or fullscreen changes (never on Play/Pause!)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !open) return undefined;
+    const gMaps = googleMapsApiRef.current;
+    if (!map || !gMaps || !open) return undefined;
 
     const syncMapToVisibleArea = () => {
-      if (!mapRef.current) return;
-      mapRef.current.resize();
-      mapRef.current.setPadding(visibleMapPadding);
+      const m = mapRef.current;
+      if (!m || !googleMapsApiRef.current) return;
+
+      if (mapContainerEl) {
+        const rect = mapContainerEl.getBoundingClientRect();
+        const curW = Math.round(rect.width * 10) / 10;
+        const curH = Math.round(rect.height * 10) / 10;
+        const prev = lastStageSizeRef.current;
+        if (Math.abs(curW - prev.w) > 1 || Math.abs(curH - prev.h) > 1) {
+          lastStageSizeRef.current = { w: curW, h: curH };
+          googleMapsApiRef.current.event.trigger(m, "resize");
+        }
+      }
+      applyMapPaddingIfNeeded(m, visibleMapPadding);
 
       const pts = pointsRef.current;
       if (!hasFittedInitialBoundsRef.current || pts.length === 0) return;
 
+      const curZoom = m.getZoom?.() ?? 12;
       if (isCompleted) {
-        if (!isPlaying) {
+        if (isPlayingRef.current && followVehicleRef.current) {
+          const idx = Math.min(Math.max(0, playbackIdxForStyleRef.current), pts.length - 1);
+          const curPt = pts[idx];
+          if (curPt) {
+            markProgrammaticMove(m, 380);
+            m.panTo(offsetCenterForPadding(curPt.lat, curPt.lng, curZoom, visibleMapPadding));
+          }
+        } else if (!isPlayingRef.current) {
           handleFitBounds(prefersReducedMotion ? 0 : 280);
         }
       } else if (followVehicleRef.current) {
         const tip = pts[pts.length - 1];
         if (tip) {
-          mapRef.current.easeTo({
-            center: [tip.lng, tip.lat],
-            duration: prefersReducedMotion ? 0 : 280,
-          });
+          markProgrammaticMove(m, 380);
+          m.panTo(offsetCenterForPadding(tip.lat, tip.lng, curZoom, visibleMapPadding));
         }
       } else {
         handleFitBounds(prefersReducedMotion ? 0 : 280);
@@ -1104,17 +1749,58 @@ export default function VehicleGpsTrackingModal({
     };
   }, [
     open,
+    mapContainerEl,
     sheetSnap,
     isPhonePortrait,
     isPhoneLandscape,
     isTablet,
     isFullscreen,
     visibleMapPadding,
+    applyMapPaddingIfNeeded,
+    markProgrammaticMove,
     handleFitBounds,
     isCompleted,
-    isPlaying,
     prefersReducedMotion,
   ]);
+
+  // Dev-only (?gpsDebug=1) 1-second counters + bounding-rect delta monitor
+  useEffect(() => {
+    if (!open || !debugEnabled) return undefined;
+    let baselineRect = mapContainerEl ? mapContainerEl.getBoundingClientRect() : null;
+    const intervalId = setInterval(() => {
+      const c = debugCountersRef.current;
+      let rectStr = "0x0";
+      let sizeDeltaPx = 0;
+      if (mapContainerEl) {
+        const r = mapContainerEl.getBoundingClientRect();
+        rectStr = `${Math.round(r.width)}x${Math.round(r.height)}`;
+        if (baselineRect) {
+          sizeDeltaPx = Math.round(
+            Math.max(
+              Math.abs(r.width - baselineRect.width),
+              Math.abs(r.height - baselineRect.height)
+            )
+          );
+        }
+        baselineRect = r;
+      }
+      const snap = { ...c, rectStr, sizeDeltaPx };
+      debugCountersRef.current = createDebugCounters();
+      setDebugSnapshot(snap);
+      if (sizeDeltaPx > 1 || isPlayingRef.current) {
+        console.info("[GPS Debug /s]", snap);
+      }
+    }, 1000);
+    return () => clearInterval(intervalId);
+  }, [open, debugEnabled, mapContainerEl]);
+
+  const handleDebugToggle = useCallback((key, nextVal) => {
+    setDebugToggles((prev) => {
+      const next = { ...prev, [key]: nextVal };
+      debugTogglesRef.current = next;
+      return next;
+    });
+  }, []);
 
   // Analytics derived via useMemo
   const completedSnapshot = useMemo(() => {
@@ -1185,8 +1871,11 @@ export default function VehicleGpsTrackingModal({
     activePoint,
     latestPoint,
     longHalts,
+    shouldResolveHalts: !isPhonePortrait || sheetSnap !== "peek",
+    visibleHaltLimit: 5,
     goodsDelivery: row?.goods_delivery,
     accessToken: process.env.REACT_APP_MAPBOX_ACCESS_TOKEN,
+    mapReady,
   });
 
   const currentPlaceLabel = useMemo(() => {
@@ -1262,6 +1951,22 @@ export default function VehicleGpsTrackingModal({
   const isTrackerOffline =
     !isCompleted && !loading && Boolean(latestPoint?.time) && pingAgeMs > STALE_OFFLINE_MS;
 
+  // Keep live truck state (moving/stopped/no_signal), last-seen pill, and tooltip time synced every 1s
+  useEffect(() => {
+    if (!open || isCompleted || !latestPoint || !truckOverlayElRef.current) return;
+    const el = truckOverlayElRef.current;
+
+    const visualState = resolveTruckVisualState(latestPoint, false, false, pingNowMs);
+    lastTruckVisualStateRef.current = visualState;
+    applyTruckMarkerAppearance(el, {
+      visualState,
+      vehicleText: vehicleNo,
+      updatedText: buildUpdatedTimeText(latestPoint, pingNowMs),
+      lastSeenShort: latestPoint.time ? formatRelativePing(latestPoint.time, pingNowMs) : "",
+      hasValidHeading: headingStateRef.current.hasValidHeading,
+    });
+  }, [open, isCompleted, latestPoint, pingNowMs, vehicleNo]);
+
   const currentStyleLabel = useMemo(() => {
     if (mapStyle === STREET_STYLE) return "Day";
     if (mapStyle === DUSK_STYLE) return "Dusk";
@@ -1270,22 +1975,125 @@ export default function VehicleGpsTrackingModal({
   }, [mapStyle]);
 
   const handleResumeFollow = useCallback(() => {
+    followVehicleRef.current = true;
     setFollowVehicle(true);
     const pt = !isCompleted ? liveSnapshot.latestPoint : activePoint;
-    if (pt && mapRef.current) {
-      mapRef.current.setPadding(visibleMapPadding);
-      mapRef.current.easeTo({
-        center: [pt.lng, pt.lat],
-        zoom: Math.max(mapRef.current.getZoom(), 13),
-        duration: prefersReducedMotion ? 0 : 600,
-      });
+    const map = mapRef.current;
+    if (pt && map) {
+      cameraFollowRef.current = { lng: pt.lng, lat: pt.lat };
+      applyMapPaddingIfNeeded(map, visibleMapPadding);
+      const nextZoom = Math.max(getCleanPlayZoom(map.getZoom?.() ?? 12), 13);
+      const centered = offsetCenterForPadding(pt.lat, pt.lng, nextZoom, visibleMapPadding);
+      markProgrammaticMove(map, 450);
+      map.moveCamera({ center: centered, zoom: nextZoom });
     }
   }, [
     isCompleted,
     liveSnapshot.latestPoint,
     activePoint,
-    prefersReducedMotion,
+    applyMapPaddingIfNeeded,
+    markProgrammaticMove,
     visibleMapPadding,
+  ]);
+
+  // Rule #6: On Play with Follow, center cleanly at half-step zoom -> wait idle -> start playback clock
+  const handlePlayWithFollow = useCallback(() => {
+    if (isPlaying) {
+      playTransitionCleanupRef.current?.();
+      playTransitionCleanupRef.current = null;
+      isInitialPlayTransitionRef.current = false;
+      isProgrammaticMoveRef.current = false;
+      handlePlayToggle();
+      return;
+    }
+
+    if (pointsRef.current.length <= 1) return;
+
+    playTransitionCleanupRef.current?.();
+    playTransitionCleanupRef.current = null;
+
+    followVehicleRef.current = true;
+    setFollowVehicle(true);
+    const startIdx = preparePlaybackFromIndex();
+    const startPt = pointsRef.current[startIdx];
+    const map = mapRef.current;
+    const gMaps = googleMapsApiRef.current;
+
+    if (!startPt || !map || !gMaps) {
+      setIsPlaying(true);
+      return;
+    }
+
+    cameraFollowRef.current = { lng: startPt.lng, lat: startPt.lat };
+    applyMapPaddingIfNeeded(map, visibleMapPadding);
+    const curZoom = map.getZoom?.() ?? 12;
+    const targetZoom = debugTogglesRef.current.initialPlayZoom
+      ? getCleanPlayZoom(curZoom)
+      : curZoom;
+
+    const curCenter = map.getCenter?.();
+    const startPx = projectLngLatMercator(startPt.lng, startPt.lat, curZoom);
+    const midPx = curCenter
+      ? projectLngLatMercator(curCenter.lng(), curCenter.lat(), curZoom)
+      : startPx;
+    const needsMove =
+      Math.hypot(startPx.x - midPx.x, startPx.y - midPx.y) > 4 ||
+      Math.abs(curZoom - targetZoom) > 0.05;
+
+    const centeredStart = offsetCenterForPadding(
+      startPt.lat,
+      startPt.lng,
+      targetZoom,
+      visibleMapPadding
+    );
+
+    if (prefersReducedMotion || !needsMove) {
+      if (needsMove) {
+        isProgrammaticMoveRef.current = true;
+        map.moveCamera({ center: centeredStart, zoom: targetZoom });
+        isProgrammaticMoveRef.current = false;
+      }
+      cameraFollowRef.current = { lng: startPt.lng, lat: startPt.lat };
+      setIsPlaying(true);
+      return;
+    }
+
+    let settled = false;
+    let safetyTimer = null;
+    let idleListener = null;
+    const finishTransition = () => {
+      if (settled) return;
+      settled = true;
+      if (safetyTimer) clearTimeout(safetyTimer);
+      idleListener?.remove?.();
+      playTransitionCleanupRef.current = null;
+      isInitialPlayTransitionRef.current = false;
+      isProgrammaticMoveRef.current = false;
+      cameraFollowRef.current = { lng: startPt.lng, lat: startPt.lat };
+      setIsPlaying(true);
+    };
+
+    playTransitionCleanupRef.current = () => {
+      settled = true;
+      if (safetyTimer) clearTimeout(safetyTimer);
+      idleListener?.remove?.();
+      isInitialPlayTransitionRef.current = false;
+      isProgrammaticMoveRef.current = false;
+    };
+
+    isInitialPlayTransitionRef.current = true;
+    isProgrammaticMoveRef.current = true;
+    idleListener = gMaps.event.addListenerOnce(map, "idle", finishTransition);
+    safetyTimer = setTimeout(finishTransition, 350);
+    map.moveCamera({ center: centeredStart, zoom: targetZoom });
+  }, [
+    isPlaying,
+    handlePlayToggle,
+    preparePlaybackFromIndex,
+    setIsPlaying,
+    applyMapPaddingIfNeeded,
+    visibleMapPadding,
+    prefersReducedMotion,
   ]);
 
   const handleFocusEvent = useCallback(
@@ -1293,14 +2101,13 @@ export default function VehicleGpsTrackingModal({
       const map = mapRef.current;
       if (!map || !evt) return;
       setFollowVehicle(false);
-      map.setPadding(visibleMapPadding);
-      map.flyTo({
-        center: [evt.lng, evt.lat],
-        zoom: 14.5,
-        duration: prefersReducedMotion ? 0 : 650,
-      });
+      applyMapPaddingIfNeeded(map, visibleMapPadding);
+      const targetZoom = 14.5;
+      const centered = offsetCenterForPadding(evt.lat, evt.lng, targetZoom, visibleMapPadding);
+      markProgrammaticMove(map, 450);
+      map.moveCamera({ center: centered, zoom: targetZoom });
     },
-    [prefersReducedMotion, visibleMapPadding]
+    [visibleMapPadding, applyMapPaddingIfNeeded, markProgrammaticMove]
   );
 
   // Fixed Header Drag Handlers (ONLY the fixed header initiates sheet drag with setPointerCapture)
@@ -1520,11 +2327,11 @@ export default function VehicleGpsTrackingModal({
         }
         if (isCompleted && points.length > 1) {
           e.preventDefault();
-          handlePlayToggle();
+          handlePlayWithFollow();
         }
       }
     },
-    [isPhonePortrait, isCompleted, points.length, handlePlayToggle, commitSheetSnap]
+    [isPhonePortrait, isCompleted, points.length, handlePlayWithFollow, commitSheetSnap]
   );
 
   const headerChipLabel = isCompleted
@@ -1966,7 +2773,6 @@ export default function VehicleGpsTrackingModal({
                 </span>
                 <span style={{ color: "#0f172a", fontWeight: 700, fontFamily: "monospace" }}>
                   {maskedImei}
-                  {isUsingDemoImei ? " (Demo)" : ""}
                 </span>
               </Box>
             )}
@@ -1992,6 +2798,14 @@ export default function VehicleGpsTrackingModal({
               </span>
               <span style={{ color: "#0f172a", fontWeight: 700 }}>{currentStyleLabel}</span>
             </Box>
+            {isCompleted && tripWindow?.endSource && (
+              <Box display="flex" justifyContent="space-between" gap={1}>
+                <span style={{ color: "#475569", fontWeight: 600 }}>Trip end source:</span>
+                <span style={{ color: "#0f172a", fontWeight: 700, textAlign: "right" }}>
+                  {tripWindow.endSource}
+                </span>
+              </Box>
+            )}
           </Box>
         </Collapse>
       </div>
@@ -2013,7 +2827,12 @@ export default function VehicleGpsTrackingModal({
       aria-describedby="gps-modal-subtitle"
       TransitionProps={{
         onEntered: () => {
-          if (mapRef.current) mapRef.current.resize();
+          if (mapRef.current && googleMapsApiRef.current?.event) {
+            googleMapsApiRef.current.event.trigger(mapRef.current, "resize");
+            if (pointsRef.current.length > 0 && !isPlayingRef.current) {
+              handleFitBounds(0);
+            }
+          }
         },
       }}
       PaperProps={{
@@ -2206,7 +3025,7 @@ export default function VehicleGpsTrackingModal({
             }`}
           />
 
-          {/* Phone Floating Top-Left Chip (GJ18AV7497 · Live/Delivered) & Top-Right 44px Close Button */}
+          {/* Phone Floating Top-Left Chip (Vehicle · Live/Delivered) & Top-Right 44px Close Button */}
           {isPhoneAny && (
             <>
               <button
@@ -2264,6 +3083,7 @@ export default function VehicleGpsTrackingModal({
                     whiteSpace: "nowrap",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
+                    fontVariantNumeric: "tabular-nums",
                   }}
                 >
                   {hudText}
@@ -2272,11 +3092,18 @@ export default function VehicleGpsTrackingModal({
             </div>
           )}
 
+          {debugEnabled && (
+            <GpsDebugOverlay
+              snapshot={debugSnapshot}
+              toggles={debugToggles}
+              onToggle={handleDebugToggle}
+            />
+          )}
+
           {/* Zone 2: Control Stack (Below X button on Phone) */}
           <MapControlStack
             currentStyleLabel={currentStyleLabel}
             onCycleStyle={() => {
-              setUsingStandardFallback(false);
               setMapStyle((s) => {
                 const next =
                   s === STREET_STYLE
@@ -2289,40 +3116,52 @@ export default function VehicleGpsTrackingModal({
               });
             }}
             isCompleted={isCompleted}
+            isPlaying={isPlaying}
             followVehicle={followVehicle}
             onToggleFollow={() => {
-              if (!isCompleted) {
+              if (!isCompleted || isPlaying) {
                 if (followVehicle) {
                   setFollowVehicle(false);
                 } else {
                   handleResumeFollow();
                 }
               } else if (activePoint && mapRef.current) {
-                mapRef.current.setPadding(visibleMapPadding);
-                mapRef.current.easeTo({
-                  center: [activePoint.lng, activePoint.lat],
-                  zoom: Math.max(mapRef.current.getZoom(), 13),
-                  duration: prefersReducedMotion ? 0 : 600,
+                const m = mapRef.current;
+                const nextZoom = Math.max(m.getZoom?.() ?? 12, 13);
+                markProgrammaticMove(m, 450);
+                m.moveCamera({
+                  center: offsetCenterForPadding(
+                    activePoint.lat,
+                    activePoint.lng,
+                    nextZoom,
+                    visibleMapPadding
+                  ),
+                  zoom: nextZoom,
                 });
               }
             }}
             displayCount={displayCount}
-            onFitBounds={() => handleFitBounds(650)}
+            onFitBounds={() => {
+              if (isPlaying) setFollowVehicle(false);
+              handleFitBounds(650);
+            }}
             isMobile={isPhoneAny}
             isPhonePortrait={isPhonePortrait}
             isFullscreen={isFullscreen}
             onToggleFullscreen={() => setIsFullscreen((f) => !f)}
-            onZoomIn={() =>
-              mapRef.current?.zoomIn({ duration: prefersReducedMotion ? 0 : 250 })
-            }
-            onZoomOut={() =>
-              mapRef.current?.zoomOut({ duration: prefersReducedMotion ? 0 : 250 })
-            }
+            onZoomIn={() => {
+              const m = mapRef.current;
+              if (m) m.setZoom((m.getZoom?.() ?? 10) + 1);
+            }}
+            onZoomOut={() => {
+              const m = mapRef.current;
+              if (m) m.setZoom(Math.max(3, (m.getZoom?.() ?? 10) - 1));
+            }}
             isHudColliding={isHudColliding}
           />
 
-          {/* Floating Re-center button (hidden in Full sheet snap so top map strip stays uncluttered) */}
-          {!isCompleted &&
+          {/* Floating Re-center button (Live or Replay when user pans away; hidden in Full sheet snap) */}
+          {(!isCompleted || isPlaying) &&
             !followVehicle &&
             displayCount > 0 &&
             !loading &&
@@ -2344,28 +3183,6 @@ export default function VehicleGpsTrackingModal({
               </button>
             )}
 
-          {usingStandardFallback && (
-            <Box
-              role="status"
-              sx={{
-                position: "absolute",
-                bottom: isPhonePortrait ? currentSheetVisibleHeight + 12 : mapError ? 58 : 12,
-                left: 12,
-                zIndex: 16,
-                bgcolor: "rgba(15, 23, 42, 0.92)",
-                color: "#f8fafc",
-                px: 1.5,
-                py: 0.6,
-                borderRadius: 2,
-                fontSize: "0.75rem",
-                fontWeight: 600,
-                boxShadow: "0 4px 12px rgba(0,0,0,0.16)",
-              }}
-            >
-              Using standard map
-            </Box>
-          )}
-
           {mapError && (
             <Box
               role="alert"
@@ -2373,25 +3190,25 @@ export default function VehicleGpsTrackingModal({
                 position: "absolute",
                 bottom: isPhonePortrait ? currentSheetVisibleHeight + 12 : 12,
                 left: 12,
-                zIndex: 16,
-                maxWidth: 320,
-                bgcolor: "rgba(254, 242, 242, 0.96)",
-                border: "1px solid #fecaca",
+                zIndex: 25,
+                maxWidth: 380,
+                bgcolor: "rgba(254, 242, 242, 0.98)",
+                border: "1px solid #fca5a5",
                 color: "#7f1d1d",
                 px: 1.5,
-                py: 0.8,
+                py: 0.9,
                 borderRadius: 2,
-                fontSize: "0.75rem",
-                fontWeight: 600,
-                boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
+                fontSize: "0.78rem",
+                fontWeight: 700,
+                boxShadow: "0 8px 24px rgba(15, 23, 42, 0.16)",
               }}
             >
-              Mapbox notice: {mapError}
+              Google Maps notice: {mapError}
             </Box>
           )}
 
           {/* Loading Shimmer Overlay (under X button) */}
-          {(loading || (!mapReady && !errorMsg && !gpsNotLinked)) && (
+          {(loading || (!mapReady && !mapError && !errorMsg && !gpsNotLinked)) && (
             <Box
               className="gps-map-shimmer"
               role="status"
@@ -2570,7 +3387,7 @@ export default function VehicleGpsTrackingModal({
                 isPlaying={isPlaying}
                 playbackSpeed={playbackSpeed}
                 activePoint={activePoint}
-                onPlayToggle={handlePlayToggle}
+                onPlayToggle={handlePlayWithFollow}
                 onSeek={handleSeek}
                 onSpeedChange={setPlaybackSpeed}
                 onReset={handleReset}
@@ -2640,7 +3457,7 @@ export default function VehicleGpsTrackingModal({
                         isPlaying={isPlaying}
                         playbackSpeed={playbackSpeed}
                         activePoint={activePoint}
-                        onPlayToggle={handlePlayToggle}
+                        onPlayToggle={handlePlayWithFollow}
                         onSeek={handleSeek}
                         onSpeedChange={setPlaybackSpeed}
                         onReset={handleReset}
@@ -2659,12 +3476,6 @@ export default function VehicleGpsTrackingModal({
                   )
                 ) : (
                   <>
-                    {isUsingDemoImei && (
-                      <div className="gps-demo-banner" role="alert">
-                        {GPS_STRINGS.states.demoBanner}
-                      </div>
-                    )}
-
                     <LiveStatusStrip
                       isCompleted={isCompleted}
                       streamStatus={streamStatus}
@@ -2692,7 +3503,7 @@ export default function VehicleGpsTrackingModal({
                         isPlaying={isPlaying}
                         playbackSpeed={playbackSpeed}
                         activePoint={activePoint}
-                        onPlayToggle={handlePlayToggle}
+                        onPlayToggle={handlePlayWithFollow}
                         onSeek={handleSeek}
                         onSpeedChange={setPlaybackSpeed}
                         onReset={handleReset}
@@ -2737,11 +3548,6 @@ export default function VehicleGpsTrackingModal({
             {/* PHONE LANDSCAPE (<500px height): Side panel layout */}
             {isPhoneLandscape && (
               <>
-                {isUsingDemoImei && (
-                  <div className="gps-demo-banner" role="alert">
-                    {GPS_STRINGS.states.demoBanner}
-                  </div>
-                )}
                 <LiveStatusStrip
                   isCompleted={isCompleted}
                   streamStatus={streamStatus}
@@ -2768,7 +3574,7 @@ export default function VehicleGpsTrackingModal({
                     isPlaying={isPlaying}
                     playbackSpeed={playbackSpeed}
                     activePoint={activePoint}
-                    onPlayToggle={handlePlayToggle}
+                    onPlayToggle={handlePlayWithFollow}
                     onSeek={handleSeek}
                     onSpeedChange={setPlaybackSpeed}
                     onReset={handleReset}
@@ -2802,11 +3608,6 @@ export default function VehicleGpsTrackingModal({
             {/* DESKTOP (>=1025px) & TABLET (601-1024px) */}
             {!isPhoneAny && (
               <>
-                {isUsingDemoImei && (
-                  <div className="gps-demo-banner" role="alert">
-                    {GPS_STRINGS.states.demoBanner}
-                  </div>
-                )}
                 <LiveStatusStrip
                   isCompleted={isCompleted}
                   streamStatus={streamStatus}
@@ -2835,7 +3636,7 @@ export default function VehicleGpsTrackingModal({
                     isPlaying={isPlaying}
                     playbackSpeed={playbackSpeed}
                     activePoint={activePoint}
-                    onPlayToggle={handlePlayToggle}
+                    onPlayToggle={handlePlayWithFollow}
                     onSeek={handleSeek}
                     onSpeedChange={setPlaybackSpeed}
                     onReset={handleReset}

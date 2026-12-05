@@ -28,10 +28,32 @@ const extractReadablePlace = (feature) => {
   return locality || district || props.place_formatted || null;
 };
 
+const extractGooglePlace = (results) => {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const comps = results[0].address_components || [];
+  let locality = null;
+  let district = null;
+  for (const c of comps) {
+    const types = c.types || [];
+    if (!locality && (types.includes("locality") || types.includes("sublocality_level_1"))) {
+      locality = c.long_name;
+    }
+    if (!district && types.includes("administrative_area_level_2")) {
+      district = c.long_name;
+    }
+  }
+  if (locality && district && locality.toLowerCase() !== district.toLowerCase()) {
+    return `${locality}, ${district}`;
+  }
+  return locality || district || results[0].formatted_address || null;
+};
+
+let googleGeocoderBlocked = false;
+let googleDirectionsBlocked = false;
+
 /**
- * Resolves Mapbox v6 reverse geocoding for current truck position (throttled to >=500m move
- * or new stop + max 1/min), long halts (cached once per 3-decimal coordinate), forward geocoding
- * for goods_delivery, and Mapbox Directions remaining road distance (divided by truck's avg speed).
+ * Resolves Google Maps Geocoder / Directions with silent fallback to Mapbox v6 or coordinates
+ * if sub-APIs are not enabled on the client key.
  */
 export function useMapboxPlaces({
   open,
@@ -39,8 +61,11 @@ export function useMapboxPlaces({
   activePoint,
   latestPoint,
   longHalts = [],
+  shouldResolveHalts = true,
+  visibleHaltLimit = 5,
   goodsDelivery,
   accessToken,
+  mapReady = false,
 }) {
   const [cacheTick, setCacheTick] = useState(0);
   const [destCoords, setDestCoords] = useState(null);
@@ -53,7 +78,7 @@ export function useMapboxPlaces({
 
   const fetchReversePlace = useCallback(
     async (lat, lng, signal) => {
-      if (lat == null || lng == null || !accessToken) return null;
+      if (lat == null || lng == null) return null;
       const key = roundCoordKey(lat, lng);
       if (reversePlaceCache.has(key)) {
         return reversePlaceCache.get(key);
@@ -62,15 +87,41 @@ export function useMapboxPlaces({
 
       inflightKeysRef.current.add(key);
       try {
-        const url = `https://api.mapbox.com/search/geocode/v6/reverse?longitude=${encodeURIComponent(
-          lng
-        )}&latitude=${encodeURIComponent(
-          lat
-        )}&types=locality,place,district&language=en&access_token=${encodeURIComponent(accessToken)}`;
-        const res = await fetch(url, { signal });
-        if (!res.ok) throw new Error(`Reverse geocode ${res.status}`);
-        const json = await res.json();
-        const place = extractReadablePlace(json?.features?.[0]) || null;
+        let place = null;
+        if (
+          !googleGeocoderBlocked &&
+          typeof window !== "undefined" &&
+          window.google?.maps?.Geocoder
+        ) {
+          try {
+            const geocoder = new window.google.maps.Geocoder();
+            const gRes = await geocoder.geocode({
+              location: { lat: Number(lat), lng: Number(lng) },
+            });
+            place = extractGooglePlace(gRes?.results) || null;
+          } catch (gErr) {
+            const code = String(gErr?.code || gErr?.message || "");
+            if (code.includes("REQUEST_DENIED") || code.includes("OVER_QUERY_LIMIT")) {
+              googleGeocoderBlocked = true;
+            }
+          }
+        }
+
+        if (!place && accessToken) {
+          const url = `https://api.mapbox.com/search/geocode/v6/reverse?longitude=${encodeURIComponent(
+            lng
+          )}&latitude=${encodeURIComponent(
+            lat
+          )}&types=locality,place,district&language=en&access_token=${encodeURIComponent(
+            accessToken
+          )}`;
+          const res = await fetch(url, { signal });
+          if (res.ok) {
+            const json = await res.json();
+            place = extractReadablePlace(json?.features?.[0]) || null;
+          }
+        }
+
         if (place) {
           reversePlaceCache.set(key, place);
           setCacheTick((t) => t + 1);
@@ -91,7 +142,13 @@ export function useMapboxPlaces({
   // 1. Reverse geocode current truck position (Live: >500m move or just stopped, <= 1/min; Completed: target point)
   useEffect(() => {
     const targetPt = !isCompleted ? latestPoint : activePoint;
-    if (!open || !targetPt || targetPt.lat == null || targetPt.lng == null || !accessToken) {
+    if (
+      !open ||
+      !targetPt ||
+      targetPt.lat == null ||
+      targetPt.lng == null ||
+      (!accessToken && !(typeof window !== "undefined" && window.google?.maps?.Geocoder))
+    ) {
       return undefined;
     }
 
@@ -125,36 +182,54 @@ export function useMapboxPlaces({
     fetchReversePlace(targetPt.lat, targetPt.lng, controller.signal);
 
     return () => controller.abort();
-  }, [open, isCompleted, latestPoint, activePoint, accessToken, fetchReversePlace]);
+  }, [open, isCompleted, latestPoint, activePoint, accessToken, mapReady, fetchReversePlace]);
 
-  // 2. Reverse geocode long halts (>=15m), once per unique 3-decimal coordinate (capped cleanly)
+  // 2. Reverse geocode only visible long halts lazily with max 2 concurrent requests
   useEffect(() => {
-    if (!open || !accessToken || !Array.isArray(longHalts) || longHalts.length === 0) {
+    if (
+      !open ||
+      !shouldResolveHalts ||
+      (!accessToken && !(typeof window !== "undefined" && window.google?.maps?.Geocoder)) ||
+      !Array.isArray(longHalts) ||
+      longHalts.length === 0
+    ) {
       return undefined;
     }
     const controller = new AbortController();
     let cancelled = false;
 
-    const resolveHalts = async () => {
-      for (const halt of longHalts.slice(0, 12)) {
-        if (cancelled) break;
-        if (halt?.lat == null || halt?.lng == null) continue;
-        const key = roundCoordKey(halt.lat, halt.lng);
-        if (reversePlaceCache.has(key)) continue;
+    const queue = longHalts
+      .slice(0, Math.max(1, visibleHaltLimit))
+      .filter((h) => h?.lat != null && h?.lng != null && !reversePlaceCache.has(roundCoordKey(h.lat, h.lng)));
+
+    if (queue.length === 0) return undefined;
+
+    let cursor = 0;
+    const worker = async () => {
+      while (!cancelled) {
+        const idx = cursor++;
+        if (idx >= queue.length) break;
+        const halt = queue[idx];
         await fetchReversePlace(halt.lat, halt.lng, controller.signal);
       }
     };
-    resolveHalts();
+
+    const workers = Array.from({ length: Math.min(2, queue.length) }, () => worker());
+    Promise.allSettled(workers);
 
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [open, accessToken, longHalts, fetchReversePlace]);
+  }, [open, shouldResolveHalts, visibleHaltLimit, accessToken, mapReady, longHalts, fetchReversePlace]);
 
   // 3. Forward geocode goods_delivery destination once (cached)
   useEffect(() => {
-    if (!open || !goodsDelivery || !accessToken) {
+    const hasGoogleGeo =
+      !googleGeocoderBlocked &&
+      typeof window !== "undefined" &&
+      Boolean(window.google?.maps?.Geocoder);
+    if (!open || !goodsDelivery || (!accessToken && !hasGoogleGeo)) {
       setDestCoords(null);
       setDestLookupFailed(false);
       return undefined;
@@ -179,15 +254,43 @@ export function useMapboxPlaces({
     const run = async () => {
       try {
         const searchQuery = q.toLowerCase().includes("india") ? q : `${q}, Gujarat, India`;
-        const url = `https://api.mapbox.com/search/geocode/v6/forward?q=${encodeURIComponent(
-          searchQuery
-        )}&country=in&limit=1&language=en&access_token=${encodeURIComponent(accessToken)}`;
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) throw new Error(`Forward geocode ${res.status}`);
-        const json = await res.json();
-        const coords = json?.features?.[0]?.geometry?.coordinates;
-        if (Array.isArray(coords) && coords.length === 2) {
-          const resolved = { lng: Number(coords[0]), lat: Number(coords[1]) };
+        let resolved = null;
+
+        if (
+          !googleGeocoderBlocked &&
+          typeof window !== "undefined" &&
+          window.google?.maps?.Geocoder
+        ) {
+          try {
+            const geocoder = new window.google.maps.Geocoder();
+            const gRes = await geocoder.geocode({ address: searchQuery, region: "in" });
+            const loc = gRes?.results?.[0]?.geometry?.location;
+            if (loc) {
+              resolved = { lng: Number(loc.lng()), lat: Number(loc.lat()) };
+            }
+          } catch (gErr) {
+            const code = String(gErr?.code || gErr?.message || "");
+            if (code.includes("REQUEST_DENIED") || code.includes("OVER_QUERY_LIMIT")) {
+              googleGeocoderBlocked = true;
+            }
+          }
+        }
+
+        if (!resolved && accessToken) {
+          const url = `https://api.mapbox.com/search/geocode/v6/forward?q=${encodeURIComponent(
+            searchQuery
+          )}&country=in&limit=1&language=en&access_token=${encodeURIComponent(accessToken)}`;
+          const res = await fetch(url, { signal: controller.signal });
+          if (res.ok) {
+            const json = await res.json();
+            const coords = json?.features?.[0]?.geometry?.coordinates;
+            if (Array.isArray(coords) && coords.length === 2) {
+              resolved = { lng: Number(coords[0]), lat: Number(coords[1]) };
+            }
+          }
+        }
+
+        if (resolved) {
           forwardDestCache.set(cacheKey, resolved);
           setDestCoords(resolved);
           setDestLookupFailed(false);
@@ -206,10 +309,14 @@ export function useMapboxPlaces({
     run();
 
     return () => controller.abort();
-  }, [open, goodsDelivery, accessToken]);
+  }, [open, goodsDelivery, accessToken, mapReady]);
 
-  // 4. Remaining road distance via Mapbox Directions (Live mode when destination coordinates known; >=2km move or >=2m cooldown)
+  // 4. Remaining road distance via Google Directions / Mapbox fallback
   useEffect(() => {
+    const hasGoogleDir =
+      !googleDirectionsBlocked &&
+      typeof window !== "undefined" &&
+      Boolean(window.google?.maps?.DirectionsService);
     if (
       !open ||
       isCompleted ||
@@ -217,7 +324,7 @@ export function useMapboxPlaces({
       latestPoint.lat == null ||
       latestPoint.lng == null ||
       !destCoords ||
-      !accessToken
+      (!accessToken && !hasGoogleDir)
     ) {
       if (isCompleted) setRemainingRoadKm(null);
       return undefined;
@@ -248,15 +355,46 @@ export function useMapboxPlaces({
 
     const run = async () => {
       try {
-        const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${latestPoint.lng},${latestPoint.lat};${destCoords.lng},${destCoords.lat}?overview=false&access_token=${encodeURIComponent(
-          accessToken
-        )}`;
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) throw new Error(`Directions ${res.status}`);
-        const json = await res.json();
-        const distMeters = json?.routes?.[0]?.distance;
-        if (distMeters != null && Number.isFinite(Number(distMeters))) {
-          const km = Number((Number(distMeters) / 1000).toFixed(1));
+        let km = null;
+        if (
+          !googleDirectionsBlocked &&
+          typeof window !== "undefined" &&
+          window.google?.maps?.DirectionsService
+        ) {
+          try {
+            const svc = new window.google.maps.DirectionsService();
+            const dRes = await svc.route({
+              origin: { lat: Number(latestPoint.lat), lng: Number(latestPoint.lng) },
+              destination: { lat: Number(destCoords.lat), lng: Number(destCoords.lng) },
+              travelMode: window.google.maps.TravelMode.DRIVING,
+            });
+            const meters = dRes?.routes?.[0]?.legs?.[0]?.distance?.value;
+            if (meters != null && Number.isFinite(Number(meters))) {
+              km = Number((Number(meters) / 1000).toFixed(1));
+            }
+          } catch (gErr) {
+            const code = String(gErr?.code || gErr?.message || "");
+            if (code.includes("REQUEST_DENIED") || code.includes("OVER_QUERY_LIMIT")) {
+              googleDirectionsBlocked = true;
+            }
+          }
+        }
+
+        if (km == null && accessToken) {
+          const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${latestPoint.lng},${latestPoint.lat};${destCoords.lng},${destCoords.lat}?overview=false&access_token=${encodeURIComponent(
+            accessToken
+          )}`;
+          const res = await fetch(url, { signal: controller.signal });
+          if (res.ok) {
+            const json = await res.json();
+            const distMeters = json?.routes?.[0]?.distance;
+            if (distMeters != null && Number.isFinite(Number(distMeters))) {
+              km = Number((Number(distMeters) / 1000).toFixed(1));
+            }
+          }
+        }
+
+        if (km != null) {
           directionsCache.set(dirKey, km);
           setRemainingRoadKm(km);
         }
@@ -269,7 +407,7 @@ export function useMapboxPlaces({
     run();
 
     return () => controller.abort();
-  }, [open, isCompleted, latestPoint, destCoords, accessToken]);
+  }, [open, isCompleted, latestPoint, destCoords, accessToken, mapReady]);
 
   const getPlaceLabel = useCallback(
     (lat, lng, withNearPrefix = false) => {
