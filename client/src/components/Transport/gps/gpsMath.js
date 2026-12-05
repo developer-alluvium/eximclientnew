@@ -64,6 +64,8 @@ export const STALE_OFFLINE_MS = 15 * 60 * 1000;
 export const MAX_RECONNECT_BACKOFF_MS = 30000;
 
 export const IST_TIMEZONE = "Asia/Kolkata";
+export const GPS_TELEMETRY_START_DATE_ISO = "2026-11-20T00:00:00+05:30";
+export const GPS_TELEMETRY_START_MS = new Date(GPS_TELEMETRY_START_DATE_ISO).getTime();
 
 export const HEADING_MIN_SPAN_KM = 0.018;
 export const HEADING_MIN_MOVE_KM = 0.015;
@@ -782,6 +784,19 @@ export const formatShortDateTimeIST = (val) => {
     timeZone: IST_TIMEZONE,
   });
   return `${datePart}, ${timePart}`;
+};
+
+/** Format full calendar date with year in IST (e.g. "28 Oct 2025"). */
+export const formatFullDateIST = (val) => {
+  if (!val) return "—";
+  const d = val instanceof Date ? val : new Date(val);
+  if (isNaN(d.getTime())) return "—";
+  return d.toLocaleDateString("en-IN", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: IST_TIMEZONE,
+  });
 };
 
 /** Plain-language movement/ignition description (short or detailed). */

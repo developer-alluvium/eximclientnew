@@ -108,6 +108,12 @@ export const GPS_STRINGS = {
     noDataTitle: "No data in this period",
     noDataBody: (vehicleNo, startStr, endStr) =>
       `No data in this period for ${vehicleNo || "this vehicle"} (${startStr} to ${endStr}).`,
+    noDataRetentionTitle: "GPS history outside retention window",
+    noDataRetentionBody: (vehicleNo, startStr, endStr) =>
+      `No stored telemetry found for ${vehicleNo || "this vehicle"} (${startStr} to ${endStr}). GPS telemetry is only retained for roughly the last 2 months.`,
+    beforeTelemetryTitle: "GPS data starts from 20 Nov 2026",
+    beforeTelemetryBody: (vehicleNo, lrDateStr) =>
+      `GPS telemetry storage began on 20 Nov 2026. No GPS route data is available for ${vehicleNo || "this vehicle"} (LR date: ${lrDateStr}).`,
     offlineBanner: (timeStr, place) =>
       place
         ? `Last seen ${timeStr} near ${place}. The truck may be in a low-signal area.`

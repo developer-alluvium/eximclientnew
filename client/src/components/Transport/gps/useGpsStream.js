@@ -2,6 +2,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "axios";
 import { getCookie } from "../../../utils/cookies";
 import {
+  GPS_TELEMETRY_START_DATE_ISO,
+  GPS_TELEMETRY_START_MS,
   MAX_RECONNECT_BACKOFF_MS,
   buildDisplayLods,
   buildReplayLookup,
@@ -18,6 +20,7 @@ import {
 const REQUEST_TIMEOUT_MS = 15000;
 const TRACKING_HISTORY_TIMEOUT_MS = 10000;
 const MAX_COMPLETED_CACHE_ENTRIES = 20;
+const FALLBACK_COMPLETED_WINDOW_MS = 4 * 24 * 60 * 60 * 1000;
 
 // Session-scoped immutable Completed-trip caches (keyed by imei|start|end) + in-flight request dedupe
 const completedTripCache = new Map();
@@ -365,10 +368,19 @@ export function useGpsStream({
         let sharedPromise = inflightCompletedMap.get(aliasKey);
         if (!sharedPromise) {
           sharedPromise = (async () => {
-            const initialEndDate = hintEndDate || new Date();
+            const fourDaysEndDate = new Date(
+              startDate.getTime() + FALLBACK_COMPLETED_WINDOW_MS
+            );
+            const initialEndDate = hintEndDate || fourDaysEndDate;
+            const startMs = startDate.getTime();
+            const isLrBeforeStorageStart = startMs < GPS_TELEMETRY_START_MS;
+            const skipInitialGpsFetch = initialEndDate.getTime() <= GPS_TELEMETRY_START_MS;
+            const effectiveInitialStartIso = isLrBeforeStorageStart
+              ? GPS_TELEMETRY_START_DATE_ISO
+              : startIso;
             const initialEndIso = initialEndDate.toISOString();
 
-            // Run /tracking-history and /gps/history in parallel (eliminates waterfall!)
+            // Run /tracking-history and /gps/history in parallel unless the whole window predates 20 Nov 2026
             const [histResult, gpsResult] = await Promise.allSettled([
               axios.get(`${process.env.REACT_APP_API_STRING}/transport/tracking-history`, {
                 params: {
@@ -379,17 +391,19 @@ export function useGpsStream({
                 headers,
                 timeout: TRACKING_HISTORY_TIMEOUT_MS,
               }),
-              axios.get(`${process.env.REACT_APP_API_STRING}/transport/gps/history`, {
-                params: {
-                  ...(vehicleNo && { vehicleNo }),
-                  ...(rowGpsImei && { imei: rowGpsImei }),
-                  start: startIso,
-                  end: initialEndIso,
-                  compact: "1",
-                },
-                headers,
-                timeout: REQUEST_TIMEOUT_MS,
-              }),
+              skipInitialGpsFetch
+                ? Promise.resolve(null)
+                : axios.get(`${process.env.REACT_APP_API_STRING}/transport/gps/history`, {
+                    params: {
+                      ...(vehicleNo && { vehicleNo }),
+                      ...(rowGpsImei && { imei: rowGpsImei }),
+                      start: effectiveInitialStartIso,
+                      end: initialEndIso,
+                      compact: "1",
+                    },
+                    headers,
+                    timeout: REQUEST_TIMEOUT_MS,
+                  }),
             ]);
 
             let histList = [];
@@ -412,7 +426,7 @@ export function useGpsStream({
               throw gpsResult.reason;
             }
 
-            let payload = gpsRes.data?.data || {};
+            let payload = gpsRes?.data?.data || {};
             let apiSummary = payload.summary || null;
             let initialPoints = cleanPointsSequence(payload.route || [], null);
 
@@ -424,42 +438,74 @@ export function useGpsStream({
               finalEndDate = offloadDate;
               finalEndSource = "6-Offloaded";
               const offloadMs = offloadDate.getTime();
-              const fetchedMs = initialEndDate.getTime();
-              if (offloadMs - fetchedMs > 60 * 1000 || fetchedMs - offloadMs > 5 * 60 * 1000) {
-                const exactRes = await axios.get(
-                  `${process.env.REACT_APP_API_STRING}/transport/gps/history`,
-                  {
-                    params: {
-                      ...(vehicleNo && { vehicleNo }),
-                      ...(rowGpsImei && { imei: rowGpsImei }),
-                      start: startIso,
-                      end: offloadDate.toISOString(),
-                      compact: "1",
-                    },
-                    headers,
-                    timeout: REQUEST_TIMEOUT_MS,
-                  }
-                );
-                payload = exactRes.data?.data || {};
-                apiSummary = payload.summary || null;
-                initialPoints = cleanPointsSequence(payload.route || [], null);
-              } else if (fetchedMs - offloadMs > 60 * 1000) {
-                initialPoints = initialPoints.filter((p) => p._tMs <= offloadMs);
-              }
-            } else if (histSucceeded || !hintEndDate) {
-              // 6-Offloaded is truly missing -> fall back to last GPS point and mark source clearly
-              if (initialPoints.length > 0) {
-                finalEndDate = new Date(initialPoints[initialPoints.length - 1].time);
-                finalEndSource = "Last GPS point (6-Offloaded missing)";
+              if (offloadMs <= GPS_TELEMETRY_START_MS) {
+                initialPoints = [];
+                apiSummary = null;
               } else {
-                finalEndDate = hintEndDate || initialEndDate;
-                finalEndSource = "Last GPS point (6-Offloaded missing)";
+                const fetchedMs = initialEndDate.getTime();
+                if (
+                  skipInitialGpsFetch ||
+                  offloadMs - fetchedMs > 60 * 1000 ||
+                  fetchedMs - offloadMs > 5 * 60 * 1000
+                ) {
+                  const exactRes = await axios.get(
+                    `${process.env.REACT_APP_API_STRING}/transport/gps/history`,
+                    {
+                      params: {
+                        ...(vehicleNo && { vehicleNo }),
+                        ...(rowGpsImei && { imei: rowGpsImei }),
+                        start: effectiveInitialStartIso,
+                        end: offloadDate.toISOString(),
+                        compact: "1",
+                      },
+                      headers,
+                      timeout: REQUEST_TIMEOUT_MS,
+                    }
+                  );
+                  payload = exactRes.data?.data || {};
+                  apiSummary = payload.summary || null;
+                  initialPoints = cleanPointsSequence(payload.route || [], null);
+                } else if (fetchedMs - offloadMs > 60 * 1000) {
+                  initialPoints = initialPoints.filter((p) => p._tMs <= offloadMs);
+                }
               }
             } else {
-              // /tracking-history failed; retain row.tracking_status_date hint
-              finalEndDate = hintEndDate;
-              finalEndSource = row?.tracking_status || "Tracking Status (history unavailable)";
+              // Offload time not recorded -> strictly cap window to LR date + 4 days (never pull later unrelated trips up to today)
+              finalEndDate = fourDaysEndDate;
+              finalEndSource = "LR date + 4 days (6-Offloaded missing)";
+              const targetMs = fourDaysEndDate.getTime();
+              if (targetMs <= GPS_TELEMETRY_START_MS) {
+                initialPoints = [];
+                apiSummary = null;
+              } else {
+                const fetchedMs = initialEndDate.getTime();
+                if (skipInitialGpsFetch || targetMs - fetchedMs > 60 * 1000) {
+                  const boundedRes = await axios.get(
+                    `${process.env.REACT_APP_API_STRING}/transport/gps/history`,
+                    {
+                      params: {
+                        ...(vehicleNo && { vehicleNo }),
+                        ...(rowGpsImei && { imei: rowGpsImei }),
+                        start: effectiveInitialStartIso,
+                        end: fourDaysEndDate.toISOString(),
+                        compact: "1",
+                      },
+                      headers,
+                      timeout: REQUEST_TIMEOUT_MS,
+                    }
+                  );
+                  payload = boundedRes.data?.data || {};
+                  apiSummary = payload.summary || null;
+                  initialPoints = cleanPointsSequence(payload.route || [], null);
+                } else {
+                  initialPoints = initialPoints.filter((p) => p._tMs <= targetMs);
+                }
+              }
             }
+
+            const beforeTelemetryStart =
+              finalEndDate.getTime() <= GPS_TELEMETRY_START_MS ||
+              (isLrBeforeStorageStart && initialPoints.length === 0);
 
             if (process.env.NODE_ENV === "development") {
               const hintMatched = Boolean(
@@ -468,7 +514,7 @@ export function useGpsStream({
                   Math.abs(hintEndDate.getTime() - offloadDate.getTime()) <= 60000
               );
               console.info(
-                `[GPS Window] vehicle=${vehicleNo || rowGpsImei} source="${finalEndSource}" hintMatchedOffload=${hintMatched} start=${startIso} end=${finalEndDate.toISOString()}`
+                `[GPS Window] vehicle=${vehicleNo || rowGpsImei} source="${finalEndSource}" hintMatchedOffload=${hintMatched} beforeTelemetryStart=${beforeTelemetryStart} start=${startIso} end=${finalEndDate.toISOString()}`
               );
             }
 
@@ -480,6 +526,7 @@ export function useGpsStream({
                 start: startDate,
                 end: finalEndDate,
                 endSource: finalEndSource,
+                beforeTelemetryStart,
               },
               apiSummary,
               points: initialPoints,
@@ -487,7 +534,7 @@ export function useGpsStream({
               replayLookup: buildReplayLookup(initialPoints),
             });
 
-            if (initialPoints.length > 0) {
+            if (initialPoints.length > 0 || (beforeTelemetryStart && histSucceeded)) {
               setBoundedCache(completedTripCache, canonicalKey, resultEntry);
               completedAliasMap.set(aliasKey, canonicalKey);
             }
@@ -557,7 +604,16 @@ export function useGpsStream({
       const endDate = null;
       const endSource = "Live";
       const endIso = new Date().toISOString();
-      setTripWindow({ start: startDate, end: endDate, endSource });
+      const isLrBeforeStorageStart = startDate.getTime() < GPS_TELEMETRY_START_MS;
+      const effectiveLiveStartIso = isLrBeforeStorageStart
+        ? GPS_TELEMETRY_START_DATE_ISO
+        : startIso;
+      setTripWindow({
+        start: startDate,
+        end: endDate,
+        endSource,
+        beforeTelemetryStart: false,
+      });
 
       // Run tracking-history & initial live /history in parallel cleanly
       const [histResSettled, gpsHistResSettled] = await Promise.allSettled([
@@ -575,7 +631,7 @@ export function useGpsStream({
           params: {
             ...(vehicleNo && { vehicleNo }),
             ...(rowGpsImei && { imei: rowGpsImei }),
-            start: startIso,
+            start: effectiveLiveStartIso,
             end: endIso,
             compact: "1",
           },
@@ -611,6 +667,14 @@ export function useGpsStream({
       const payload = gpsHistResSettled.value.data?.data || {};
       const apiSummary = payload.summary || null;
       const initialPoints = cleanPointsSequence(payload.route || [], null);
+      if (isLrBeforeStorageStart && initialPoints.length === 0) {
+        setTripWindow({
+          start: startDate,
+          end: endDate,
+          endSource,
+          beforeTelemetryStart: true,
+        });
+      }
       pointsRef.current = initialPoints;
       displayPointsRef.current = simplifyPointsForDisplay(initialPoints);
 

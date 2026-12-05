@@ -63,6 +63,7 @@ import {
   evaluateStabilizedHeading,
   formatDurationMinutes,
   formatEtaLabelIST,
+  formatFullDateIST,
   formatRelativePing,
   formatShortDateTimeIST,
   maskImei,
@@ -3291,7 +3292,13 @@ export default function VehicleGpsTrackingModal({
                     ? GPS_STRINGS.states.gpsNotLinkedTitle
                     : errorMsg
                       ? GPS_STRINGS.states.errorTitle
-                      : GPS_STRINGS.states.noDataTitle}
+                      : tripWindow?.beforeTelemetryStart
+                        ? GPS_STRINGS.states.beforeTelemetryTitle
+                        : isCompleted &&
+                            tripWindow?.end &&
+                            Date.now() - new Date(tripWindow.end).getTime() > 60 * 24 * 60 * 60 * 1000
+                          ? GPS_STRINGS.states.noDataRetentionTitle
+                          : GPS_STRINGS.states.noDataTitle}
                 </Typography>
                 <Typography
                   variant="body2"
@@ -3302,14 +3309,27 @@ export default function VehicleGpsTrackingModal({
                     ? GPS_STRINGS.states.gpsNotLinkedBody(row?.branch || "support")
                     : errorMsg
                       ? errorMsg
-                      : GPS_STRINGS.states.noDataBody(
-                          vehicleNo,
-                          formatShortDateTimeIST(tripWindow.start),
-                          isCompleted ? `${formatShortDateTimeIST(tripWindow.end)} IST` : "now"
-                        )}
+                      : tripWindow?.beforeTelemetryStart
+                        ? GPS_STRINGS.states.beforeTelemetryBody(
+                            vehicleNo,
+                            formatFullDateIST(tripWindow.start)
+                          )
+                        : isCompleted &&
+                            tripWindow?.end &&
+                            Date.now() - new Date(tripWindow.end).getTime() > 60 * 24 * 60 * 60 * 1000
+                          ? GPS_STRINGS.states.noDataRetentionBody(
+                              vehicleNo,
+                              formatShortDateTimeIST(tripWindow.start),
+                              `${formatShortDateTimeIST(tripWindow.end)} IST`
+                            )
+                          : GPS_STRINGS.states.noDataBody(
+                              vehicleNo,
+                              formatShortDateTimeIST(tripWindow.start),
+                              isCompleted ? `${formatShortDateTimeIST(tripWindow.end)} IST` : "now"
+                            )}
                 </Typography>
                 <Box display="flex" alignItems="center" justifyContent="center" gap={1} flexWrap="wrap">
-                  {!gpsNotLinked && (
+                  {!gpsNotLinked && !tripWindow?.beforeTelemetryStart && (
                     <Button
                       variant="contained"
                       color="primary"
@@ -3323,7 +3343,11 @@ export default function VehicleGpsTrackingModal({
                   )}
                   {onOpenTollBooth && (
                     <Button
-                      variant={gpsNotLinked ? "contained" : "outlined"}
+                      variant={
+                        gpsNotLinked || tripWindow?.beforeTelemetryStart
+                          ? "contained"
+                          : "outlined"
+                      }
                       color="success"
                       size="small"
                       startIcon={<PlaceIcon />}
