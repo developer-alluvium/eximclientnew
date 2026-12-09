@@ -6,6 +6,7 @@ import Swal from 'sweetalert2';
 import LrEwayBillDialog from '../ewaybill/Modals/LrEwayBillDialog';
 import LiveLogisticsTrackingModal from './LiveLogisticsTrackingModal';
 import GpsFixedIcon from '@mui/icons-material/GpsFixed';
+import { hasReachedLoadedStatus } from './gps/gpsMath';
 import '../../styles/transport.scss';
 
 const loadVehicleGpsModal = () => import('./VehicleGpsTrackingModal');
@@ -92,6 +93,7 @@ const TransportTable = ({
   }, []);
 
   const handleOpenGpsTracking = (rowItem) => {
+    if (!hasReachedLoadedStatus(rowItem)) return;
     setHasMountedGpsModal(true);
     setSelectedGpsRow(rowItem);
     setIsGpsModalOpen(true);
@@ -267,25 +269,36 @@ const TransportTable = ({
                 <span className="t-sub" style={{ fontWeight: 600, color: '#1e293b' }}>
                   🚛 {veh || 'NA'}
                 </span>
-                {hasVeh && (
+                {hasVeh && (() => {
+                  const canTrackGps = hasReachedLoadedStatus(row.original);
+                  return (
                   <>
                     <Tooltip
                       trigger="hover"
                       mouseEnterDelay={0.35}
                       title={
-                        row.original.lr_completed
-                          ? "View Completed Trip GPS Route (LR Start → Offloaded)"
-                          : "Track Live Vehicle GPS (LR Start → Live)"
+                        !canTrackGps
+                          ? "GPS tracking is enabled once status reaches 1-Loaded"
+                          : row.original.lr_completed
+                            ? "View Completed Trip GPS Route (1-Loaded → Offloaded)"
+                            : "Track Live Vehicle GPS (1-Loaded → Live)"
                       }
                     >
                       <button
                         type="button"
-                        onMouseEnter={handlePreloadGpsChunk}
-                        onFocus={handlePreloadGpsChunk}
-                        onClick={() => handleOpenGpsTracking(row.original)}
-                        className={`gps-track-pill ${row.original.lr_completed ? 'is-completed' : 'is-live'}`}
+                        disabled={!canTrackGps}
+                        onMouseEnter={canTrackGps ? handlePreloadGpsChunk : undefined}
+                        onFocus={canTrackGps ? handlePreloadGpsChunk : undefined}
+                        onClick={() => canTrackGps && handleOpenGpsTracking(row.original)}
+                        className={`gps-track-pill ${
+                          !canTrackGps
+                            ? 'is-disabled'
+                            : row.original.lr_completed
+                              ? 'is-completed'
+                              : 'is-live'
+                        }`}
                       >
-                        {!row.original.lr_completed && <span className="gps-live-dot" />}
+                        {canTrackGps && !row.original.lr_completed && <span className="gps-live-dot" />}
                         <GpsFixedIcon style={{ fontSize: 13 }} />
                         <span>{row.original.lr_completed ? 'GPS Route' : 'Live GPS'}</span>
                       </button>
@@ -312,7 +325,8 @@ const TransportTable = ({
                       📍 Toll Booth
                     </span>
                   </>
-                )}
+                  );
+                })()}
               </div>
               {row.original.seal_no && row.original.seal_no !== 'NA' && (
                 <span className="t-sub" style={{ fontSize: '0.7rem', color: '#64748b' }}>
@@ -781,16 +795,26 @@ const TransportTable = ({
                         <span className="info-label">Truck:</span>
                         <span className="info-val" style={{ fontWeight: 600 }}>🚛 {veh || 'NA'}</span>
                       </div>
-                      {hasVeh && (
+                      {hasVeh && (() => {
+                        const canTrackGps = hasReachedLoadedStatus(row);
+                        return (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <button
                             type="button"
-                            className={`gps-track-pill ${row.lr_completed ? 'is-completed' : 'is-live'}`}
-                            onMouseEnter={handlePreloadGpsChunk}
-                            onFocus={handlePreloadGpsChunk}
-                            onClick={() => handleOpenGpsTracking(row)}
+                            disabled={!canTrackGps}
+                            title={!canTrackGps ? "GPS tracking is enabled once status reaches 1-Loaded" : undefined}
+                            className={`gps-track-pill ${
+                              !canTrackGps
+                                ? 'is-disabled'
+                                : row.lr_completed
+                                  ? 'is-completed'
+                                  : 'is-live'
+                            }`}
+                            onMouseEnter={canTrackGps ? handlePreloadGpsChunk : undefined}
+                            onFocus={canTrackGps ? handlePreloadGpsChunk : undefined}
+                            onClick={() => canTrackGps && handleOpenGpsTracking(row)}
                           >
-                            {!row.lr_completed && <span className="gps-live-dot" />}
+                            {canTrackGps && !row.lr_completed && <span className="gps-live-dot" />}
                             <GpsFixedIcon style={{ fontSize: 14 }} />
                             <span>{row.lr_completed ? 'GPS Route' : 'Live GPS'}</span>
                           </button>
@@ -802,7 +826,8 @@ const TransportTable = ({
                             📍 Toll Booth
                           </button>
                         </div>
-                      )}
+                        );
+                      })()}
                     </div>
 
                     {/* Route */}

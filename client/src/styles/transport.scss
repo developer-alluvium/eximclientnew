@@ -497,6 +497,23 @@
     }
   }
 
+  &.is-disabled,
+  &:disabled {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+    color: #94a3b8;
+    cursor: not-allowed;
+    opacity: 0.72;
+    box-shadow: none;
+
+    &:hover {
+      background: #f1f5f9;
+      border-color: #cbd5e1;
+      transform: none;
+      box-shadow: none;
+    }
+  }
+
   @media (max-width: 600px) {
     padding: 6px 12px;
     min-height: 44px;

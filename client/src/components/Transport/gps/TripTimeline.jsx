@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import { Box, Typography } from "@mui/material";
 import {
   Description as LrIcon,
+  Inventory2 as LoadedIcon,
   LocalShipping as DepartedIcon,
   Toll as TollIcon,
   PauseCircleOutline as HaltIcon,
@@ -9,8 +10,11 @@ import {
   CheckCircle as OffloadIcon,
 } from "@mui/icons-material";
 import {
+  extractLoadedStartDate,
+  extractOffloadedEndDate,
   formatDurationMinutes,
   formatShortDateTimeIST,
+  isLoadedStageLabel,
   parseFlexibleDateTime,
 } from "./gpsMath";
 import { GPS_STRINGS } from "./gpsStrings";
@@ -76,6 +80,23 @@ export default function TripTimeline({
       });
     }
 
+    // 1b. 1-Loaded (GPS trip start milestone)
+    const loadedDate =
+      extractLoadedStartDate(trackingHistory) ||
+      parseFlexibleDateTime(row?.loaded_at) ||
+      (isLoadedStageLabel(row?.tracking_status)
+        ? parseFlexibleDateTime(row?.tracking_status_date)
+        : null);
+    if (loadedDate) {
+      items.push({
+        id: "loaded-start",
+        type: "loaded",
+        label: GPS_STRINGS.timeline.loaded,
+        timeMs: loadedDate.getTime(),
+        timeIso: loadedDate.toISOString(),
+      });
+    }
+
     // 2. Departed (first moving point)
     if (snapshot?.firstMovingPoint?.time) {
       const depDate = new Date(snapshot.firstMovingPoint.time);
@@ -129,25 +150,15 @@ export default function TripTimeline({
     }
 
     // 6. 6-Offloaded from /transport/tracking-history
-    if (Array.isArray(trackingHistory) && trackingHistory.length > 0) {
-      const offloaded = trackingHistory.find((entry) => {
-        const txt = `${entry.trackingStatusName || ""} ${entry.change || ""}`.toLowerCase();
-        return txt.includes("6-offloaded") || txt.includes("offloaded");
+    const offDate = extractOffloadedEndDate(trackingHistory);
+    if (offDate) {
+      items.push({
+        id: "offloaded",
+        type: "offload",
+        label: GPS_STRINGS.timeline.offloaded,
+        timeMs: offDate.getTime(),
+        timeIso: offDate.toISOString(),
       });
-      if (offloaded) {
-        const offDate =
-          parseFlexibleDateTime(offloaded.timestamp) ||
-          parseFlexibleDateTime(offloaded.date, offloaded.time);
-        if (offDate) {
-          items.push({
-            id: "offloaded",
-            type: "offload",
-            label: GPS_STRINGS.timeline.offloaded,
-            timeMs: offDate.getTime(),
-            timeIso: offDate.toISOString(),
-          });
-        }
-      }
     }
 
     items.sort((a, b) => a.timeMs - b.timeMs);
@@ -158,6 +169,8 @@ export default function TripTimeline({
     switch (type) {
       case "lr":
         return <LrIcon sx={{ fontSize: 15, color: "#475569" }} />;
+      case "loaded":
+        return <LoadedIcon sx={{ fontSize: 15, color: "#0284c7" }} />;
       case "departed":
         return <DepartedIcon sx={{ fontSize: 15, color: "#047857" }} />;
       case "toll":

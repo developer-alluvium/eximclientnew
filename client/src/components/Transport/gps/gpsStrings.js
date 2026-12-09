@@ -64,6 +64,7 @@ export const GPS_STRINGS = {
   timeline: {
     heading: "Trip timeline",
     lrCreated: "LR created",
+    loaded: "1-Loaded (GPS start)",
     departed: "Departed",
     tollCrossed: (name) => `Crossed ${name}`,
     longHalt: (place, dur) => (place ? `Halt at ${place} · ${dur}` : `Halt · ${dur}`),

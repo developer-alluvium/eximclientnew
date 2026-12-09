@@ -75,10 +75,17 @@ export const getClientTransportData = async (req, res) => {
           });
 
 
-        // Enrich with tr_createdAt / lr_generated_at from local prdatas if not already returned by upstream API
+        // Enrich with tr_createdAt / lr_generated_at from local prdatas & 1-Loaded timestamp from trackingstatushistories
         for (const item of validTransportList) {
           if (!item.lr_generated_at && item.tr_createdAt) {
             item.lr_generated_at = item.tr_createdAt;
+          }
+          if (
+            !item.loaded_at &&
+            /\b1\s*[-:]\s*loaded\b/i.test(String(item.tracking_status || "")) &&
+            item.tracking_status_date
+          ) {
+            item.loaded_at = item.tracking_status_date;
           }
         }
 
@@ -129,6 +136,75 @@ export const getClientTransportData = async (req, res) => {
                     if (matchedTs) {
                       item.tr_createdAt = item.tr_createdAt || matchedTs;
                       item.lr_generated_at = matchedTs;
+                    }
+                  }
+                }
+              }
+            }
+
+            // Enrich loaded_at ("1-Loaded" stage timestamp) from trackingstatushistories
+            const missingLoaded = validTransportList.some(
+              (item) => !item.loaded_at && (item.container_id || item.container_number || item.tr_no)
+            );
+            if (missingLoaded) {
+              const containerIds = validTransportList
+                .map((i) => i.container_id)
+                .filter(Boolean);
+              const containerObjIds = containerIds
+                .filter((id) => mongoose.isValidObjectId(id))
+                .map((id) => new mongoose.Types.ObjectId(id));
+              const containerStrIds = containerIds.map((id) => String(id));
+              const containerNos = [...new Set(validTransportList.map((i) => i.container_number).filter(Boolean))];
+              const trNosAll = [...new Set(validTransportList.map((i) => i.tr_no).filter(Boolean))];
+
+              const histOr = [];
+              if (containerObjIds.length > 0) histOr.push({ containerId: { $in: containerObjIds } });
+              if (containerStrIds.length > 0) histOr.push({ containerId: { $in: containerStrIds } });
+              if (containerNos.length > 0) histOr.push({ containerNumber: { $in: containerNos } });
+              if (trNosAll.length > 0) histOr.push({ trNo: { $in: trNosAll } });
+
+              if (histOr.length > 0) {
+                const histDocs = await mongoose.connection.db
+                  .collection("trackingstatushistories")
+                  .find(
+                    { $or: histOr },
+                    { projection: { containerId: 1, containerNumber: 1, trNo: 1, history: 1 } }
+                  )
+                  .toArray();
+
+                const loadedByKey = new Map();
+                const isLoadedHist = (entry) => {
+                  const lbl = `${entry?.trackingStatusName || ""} ${entry?.change || ""}`.toLowerCase();
+                  if (!lbl || lbl.includes("offload") || lbl.includes("unload")) return false;
+                  return /\b1\s*[-:]\s*loaded\b/.test(lbl) || /\bloaded\b/.test(lbl);
+                };
+
+                for (const hd of histDocs) {
+                  if (!Array.isArray(hd.history)) continue;
+                  let earliest = null;
+                  for (const h of hd.history) {
+                    if (!isLoadedHist(h)) continue;
+                    const ts = h.timestamp || (h.date ? `${h.date}${h.time ? " " + h.time : ""}` : null);
+                    if (!ts) continue;
+                    const ms = new Date(ts).getTime();
+                    if (!earliest || (Number.isFinite(ms) && ms < earliest.ms)) {
+                      earliest = { ts, ms: Number.isFinite(ms) ? ms : Infinity };
+                    }
+                  }
+                  if (!earliest) continue;
+                  if (hd.containerId) loadedByKey.set(`id:${String(hd.containerId)}`, earliest.ts);
+                  if (hd.containerNumber) loadedByKey.set(`cn:${String(hd.containerNumber).trim()}`, earliest.ts);
+                  if (hd.trNo) loadedByKey.set(`tr:${String(hd.trNo).trim()}`, earliest.ts);
+                }
+
+                for (const item of validTransportList) {
+                  if (!item.loaded_at) {
+                    const matchedLoaded =
+                      (item.container_id && loadedByKey.get(`id:${String(item.container_id)}`)) ||
+                      (item.container_number && loadedByKey.get(`cn:${String(item.container_number).trim()}`)) ||
+                      (item.tr_no && loadedByKey.get(`tr:${String(item.tr_no).trim()}`));
+                    if (matchedLoaded) {
+                      item.loaded_at = matchedLoaded;
                     }
                   }
                 }

@@ -997,6 +997,79 @@ export const formatOdometerKm = (rawOdo, scaleToKm = 1) => {
   return `${Math.round(km).toLocaleString("en-IN")} km`;
 };
 
+/** Identify stage entries representing "1-Loaded" (never matching "6-Offloaded" / "Unloaded"). */
+export const isLoadedStageLabel = (txt) => {
+  const s = String(txt || "").trim().toLowerCase();
+  if (!s || s.includes("offload") || s.includes("unload")) return false;
+  return /\b1\s*[-:]\s*loaded\b/.test(s) || /\bloaded\b/.test(s);
+};
+
+/** Return true only once shipment tracking status has reached "1-Loaded" (stage >= 1). */
+export const hasReachedLoadedStatus = (row) => {
+  if (!row) return false;
+  const rawStatus = String(row.tracking_status || "").trim();
+  if (!rawStatus) return false;
+  const lower = rawStatus.toLowerCase();
+  if (
+    lower === "not started" ||
+    lower === "pending" ||
+    lower.startsWith("0-") ||
+    lower.includes("unloaded") ||
+    lower.includes("empty")
+  ) {
+    return false;
+  }
+  const stageMatch = lower.match(/^(\d+)\s*[-:]/);
+  if (stageMatch) {
+    return parseInt(stageMatch[1], 10) >= 1;
+  }
+  return (
+    lower.includes("loaded") ||
+    lower.includes("transit") ||
+    lower.includes("dispatched") ||
+    lower.includes("offload") ||
+    lower.includes("delivered") ||
+    lower.includes("completed")
+  );
+};
+
+/** Extract the earliest or latest valid Date from tracking-history entries matching a predicate. */
+export const extractStageDate = (historyList, matcher, pick = "earliest") => {
+  if (!Array.isArray(historyList) || historyList.length === 0) return null;
+  let chosen = null;
+  for (const entry of historyList) {
+    if (!entry) continue;
+    const label = `${entry.trackingStatusName || ""} ${entry.change || ""}`;
+    if (!matcher(label)) continue;
+    const dt =
+      parseFlexibleDateTime(entry.timestamp) ||
+      parseFlexibleDateTime(entry.date, entry.time);
+    if (!dt || isNaN(dt.getTime())) continue;
+    if (
+      !chosen ||
+      (pick === "earliest" ? dt.getTime() < chosen.getTime() : dt.getTime() > chosen.getTime())
+    ) {
+      chosen = dt;
+    }
+  }
+  return chosen;
+};
+
+/** Extract the "1-Loaded" start Date from a container's tracking-history array. */
+export const extractLoadedStartDate = (historyList) =>
+  extractStageDate(historyList, isLoadedStageLabel, "earliest");
+
+/** Extract the "6-Offloaded" end Date from a container's tracking-history array. */
+export const extractOffloadedEndDate = (historyList) =>
+  extractStageDate(
+    historyList,
+    (label) => {
+      const s = label.toLowerCase();
+      return s.includes("6-offloaded") || s.includes("offloaded");
+    },
+    "latest"
+  );
+
 /** Parse flexible LR/offload date strings into Date objects, treating bare IST timestamps reliably. */
 export const parseFlexibleDateTime = (rawDate, rawTime) => {
   if (!rawDate && !rawTime) return null;

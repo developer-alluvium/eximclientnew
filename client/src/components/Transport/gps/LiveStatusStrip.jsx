@@ -374,7 +374,9 @@ export default function LiveStatusStrip({
       {(tripWindow?.endSource?.toLowerCase().includes("6-offloaded missing") ||
         tripWindow?.endSource?.toLowerCase().includes("last gps point")) && (
         <Typography variant="caption" fontWeight={600} color="#64748b" fontSize="0.72rem">
-          Offload time not recorded — calculated up to 4 days from LR date
+          {tripWindow?.startSource === "1-Loaded"
+            ? "Offload time not recorded — calculated up to 4 days from 1-Loaded"
+            : "Offload time not recorded — calculated up to 4 days from LR date"}
         </Typography>
       )}
     </div>
