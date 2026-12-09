@@ -846,9 +846,13 @@ const TrackingMap = ({
     }));
   }, [sortedData]);
 
+  const handleBoundsSet = useCallback(() => {
+    setMapVisualizationLoading(false);
+  }, []);
+
   // 1. Initialize Google Maps ONCE when container + data are ready
   useEffect(() => {
-    if (!mapContainerRef.current) return undefined;
+    if (!isOpen || !mapContainerRef.current) return undefined;
     if (sortedData.length === 0) return undefined;
     if (mapboxMap.current) return undefined;
 
@@ -894,12 +898,15 @@ const TrackingMap = ({
       })
       .catch((err) => {
         console.error("Failed to initialize Elock Google Map:", err);
+        if (!cancelled) {
+          handleBoundsSet();
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [sortedData, mapStyle, handleBoundsSet]);
+  }, [isOpen, sortedData, mapStyle, handleBoundsSet]);
 
   // Toggle 2D / 3D perspective tilt cleanly on Google Maps
   useEffect(() => {
@@ -1277,12 +1284,6 @@ const TrackingMap = ({
       });
     }
   };
-
-  const handleBoundsSet = useCallback(() => {
-    if (isInitialLoad) {
-      setMapVisualizationLoading(false);
-    }
-  }, [isInitialLoad]);
 
   useEffect(() => {
     if (sortedData.length > 0 && isInitialLoad) {
