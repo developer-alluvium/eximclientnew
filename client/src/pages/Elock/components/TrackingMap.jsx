@@ -211,7 +211,7 @@ const TrackingMap = ({
 
   const [showPath, setShowPath] = useState(true);
   const [is3DMode, setIs3DMode] = useState(false);
-  const [mapStyle, setMapStyle] = useState("dusk");
+  const [mapStyle, setMapStyle] = useState("day");
   const [loading, setLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [currentLoading, setCurrentLoading] = useState(false);
